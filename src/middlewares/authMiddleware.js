@@ -79,7 +79,7 @@ const protect = async (req, res, next) => {
     if (employeeProfile?.exitLifecycle) {
       const exit = employeeProfile.exitLifecycle;
       // Allow INITIATED (standard for scheduled terminations) alongside approved statuses
-      const activeExitStatuses = ['APPROVED', 'CLEARANCE_IN_PROGRESS', 'PENDING_CLEARANCE', 'INITIATED'];
+      const activeExitStatuses = ['APPROVED', 'CLEARANCE_IN_PROGRESS', 'INITIATED'];
       if (activeExitStatuses.includes(exit.status)) {
         const effectiveLwd = exit.finalLastWorkingDay ? new Date(exit.finalLastWorkingDay) : (exit.lastWorkingDay ? new Date(exit.lastWorkingDay) : null);
         if (effectiveLwd && !isNaN(effectiveLwd.getTime())) {

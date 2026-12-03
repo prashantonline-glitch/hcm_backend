@@ -14,25 +14,34 @@ const getEmailClientUrl = () => {
  * Cloud platforms (Railway, Render, AWS) block outbound SMTP ports (25, 465, 587).
  * Using Resend's HTTPS API guarantees 100% instant delivery without port blocks.
  */
-const sendViaResendHttp = async ({ apiKey, from, to, subject, html, text }) => {
+const sendViaResendHttp = async ({ apiKey, from, to, subject, html, text, attachments }) => {
   const recipients = Array.isArray(to) ? to : [to];
   const cleanFrom = from || DEFAULT_FROM;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15000);
-  
+
+  const payload = {
+    from: cleanFrom,
+    to: recipients,
+    subject,
+    html: html || (text ? `<p>${text.replace(/\n/g, '<br/>')}</p>` : ''),
+    text: text || '',
+  };
+
+  if (Array.isArray(attachments) && attachments.length > 0) {
+    payload.attachments = attachments.map((att) => ({
+      filename: att.filename || 'attachment.pdf',
+      content: Buffer.isBuffer(att.content) ? att.content.toString('base64') : att.content,
+    }));
+  }
+
   const res = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: {
       'Authorization': `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      from: cleanFrom,
-      to: recipients,
-      subject,
-      html: html || (text ? `<p>${text.replace(/\n/g, '<br/>')}</p>` : ''),
-      text: text || '',
-    }),
+    body: JSON.stringify(payload),
     signal: controller.signal
   });
 
@@ -111,6 +120,7 @@ const sendEmail = async (options) => {
         subject: options.subject,
         html: options.html,
         text: options.text,
+        attachments: options.attachments,
       });
       console.log(`[EmailService/ResendAPI] Email delivered to "${options.to}" (MessageID: ${info.messageId})`);
       return { success: true, info };
@@ -125,6 +135,7 @@ const sendEmail = async (options) => {
       subject: options.subject,
       text: options.text || '',
       html: options.html || (options.text ? `<p>${options.text.replace(/\n/g, '<br/>')}</p>` : ''),
+      ...(Array.isArray(options.attachments) && options.attachments.length > 0 ? { attachments: options.attachments } : {}),
     };
 
     const info = await transporter.sendMail(mailOptions);

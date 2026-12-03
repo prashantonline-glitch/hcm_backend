@@ -86,7 +86,7 @@ const login = async (req, res, next) => {
       }
 
       // Case 2: Resignation is APPROVED / CLEARANCE_IN_PROGRESS and LWD has passed
-      const approvedStatuses = ['APPROVED', 'CLEARANCE_IN_PROGRESS', 'PENDING_CLEARANCE'];
+      const approvedStatuses = ['APPROVED', 'CLEARANCE_IN_PROGRESS'];
       if (approvedStatuses.includes(exit.status)) {
         const effectiveLwd = exit.finalLastWorkingDay ? new Date(exit.finalLastWorkingDay) : (exit.lastWorkingDay ? new Date(exit.lastWorkingDay) : null);
         if (effectiveLwd && !isNaN(effectiveLwd.getTime())) {

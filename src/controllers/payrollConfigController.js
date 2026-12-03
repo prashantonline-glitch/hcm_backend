@@ -30,7 +30,7 @@ async function autoSeedDefaultsForOrg(orgId) {
         where: { organizationId: orgId, name: sc.name }
       });
       if (!comp) {
-        const codeExists = await prisma.salaryComponent.findUnique({ where: { code: sc.defaultCode } });
+        const codeExists = await prisma.salaryComponent.findFirst({ where: { organizationId: orgId, code: sc.defaultCode } });
         const finalCode = codeExists ? (sc.defaultCode + '_' + orgPrefix) : sc.defaultCode;
 
         try {

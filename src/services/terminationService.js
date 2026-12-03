@@ -410,7 +410,7 @@ const processScheduledTerminations = async () => {
     // Query exits in pending/active status where last working day has arrived or passed
     const overdueExits = await prisma.exitLifecycle.findMany({
       where: {
-        status: { in: ['INITIATED', 'APPROVED', 'CLEARANCE_IN_PROGRESS', 'PENDING_CLEARANCE'] },
+        status: { in: ['INITIATED', 'APPROVED', 'CLEARANCE_IN_PROGRESS'] },
         OR: [
           { finalLastWorkingDay: { lte: now } },
           {

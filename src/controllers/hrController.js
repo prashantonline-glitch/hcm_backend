@@ -6,10 +6,243 @@
 
 const prisma = require('../config/prisma');
 const { z } = require('zod');
-const { sendEmail } = require('../utils/emailService');
+const PDFDocument = require('pdfkit');
+const { sendEmail, getEmailClientUrl } = require('../utils/emailService');
 const { isWorkflowEnabled, processApproval } = require('../services/approval.service');
 const { handleBase64Field } = require('../services/cloudUploadService');
 const { scheduleOrExecuteTermination, processScheduledTerminations } = require('../services/terminationService');
+
+const isDeliverableEmail = (email) => Boolean(email && typeof email === 'string' && email.includes('@') && !email.endsWith('.local'));
+
+/**
+ * Generates an Offer Letter PDF buffer using pdfkit.
+ */
+const generateOfferLetterPdfBuffer = (offer, orgName = 'HCM Cloud') => {
+  return new Promise((resolve, reject) => {
+    try {
+      const doc = new PDFDocument({ margin: 50, size: 'A4' });
+      const chunks = [];
+      doc.on('data', (chunk) => chunks.push(chunk));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', reject);
+
+      doc.fontSize(20).fillColor('#4f46e5').text(orgName, { align: 'left' });
+      doc.moveDown(0.3);
+      doc.fontSize(10).fillColor('#64748b').text('OFFICIAL OFFER OF EMPLOYMENT');
+      doc.moveTo(50, doc.y + 8).lineTo(545, doc.y + 8).strokeColor('#e2e8f0').stroke();
+      doc.moveDown(1.5);
+
+      doc.fontSize(11).fillColor('#0f172a').text(`Date: ${offer.sentDate || new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`);
+      doc.moveDown(0.8);
+      doc.fontSize(12).text(`Dear ${offer.candidate || 'Candidate'},`);
+      doc.moveDown(0.8);
+
+      if (offer.letterContent && offer.letterContent.trim()) {
+        doc.fontSize(10.5).fillColor('#334155').text(offer.letterContent.trim(), { lineGap: 4 });
+      } else {
+        doc.fontSize(10.5).fillColor('#334155').text(
+          `We are pleased to extend an offer of employment to you for the position of ${offer.role || 'Team Member'} at ${orgName}.`,
+          { lineGap: 4 }
+        );
+        doc.moveDown(0.8);
+        doc.text(`Proposed Annual Compensation (CTC): ${offer.salary || 'As discussed'}`, { lineGap: 4 });
+        doc.text(`Expected Joining Date: ${offer.joiningDate || 'To be confirmed'}`, { lineGap: 4 });
+
+        const numericCtc = Number(String(offer.salary || '').replace(/[^0-9.]/g, ''));
+        if (Number.isFinite(numericCtc) && numericCtc > 0) {
+          const basic = Math.round(numericCtc * 0.5);
+          const hra = Math.round(numericCtc * 0.2);
+          const special = Math.round(numericCtc * 0.18);
+          const pf = Math.max(0, numericCtc - basic - hra - special);
+          doc.moveDown(0.8);
+          doc.fontSize(11).fillColor('#0f172a').text('Compensation Breakup (Annual):');
+          doc.fontSize(10).fillColor('#334155');
+          doc.text(`• Basic Salary (50%): ${basic.toLocaleString()}`);
+          doc.text(`• House Rent Allowance (20%): ${hra.toLocaleString()}`);
+          doc.text(`• Special Allowance (18%): ${special.toLocaleString()}`);
+          doc.text(`• Employer PF & Retirals (12%): ${pf.toLocaleString()}`);
+          doc.text(`• Total Annual CTC: ${numericCtc.toLocaleString()}`);
+        }
+
+        doc.moveDown(0.8);
+        doc.text(
+          'Please log in to the Candidate Portal to review the full offer details and confirm your acceptance.',
+          { lineGap: 4 }
+        );
+      }
+
+      doc.moveDown(2);
+      doc.fontSize(10.5).fillColor('#0f172a').text('Sincerely,');
+      doc.text(`HR Team — ${orgName}`);
+      doc.end();
+    } catch (err) {
+      reject(err);
+    }
+  });
+};
+
+/**
+ * Resolves candidate email and dispatches the Offer Letter email with PDF attachment.
+ */
+const dispatchOfferEmail = async (offer, resolvedAppId, orgId = null) => {
+  try {
+    let candidateEmail = null;
+    let candidateName = offer.candidate || 'Candidate';
+    let orgName = 'HCM Cloud';
+
+    if (resolvedAppId) {
+      const app = await prisma.jobApplication.findUnique({
+        where: { id: resolvedAppId },
+        include: {
+          candidate: { include: { user: { select: { email: true } } } },
+          jobPost: { include: { organization: { select: { name: true } } } },
+        },
+      });
+      candidateEmail = app?.candidate?.user?.email || null;
+      candidateName = app?.candidate?.fullName || candidateName;
+      orgName = app?.jobPost?.organization?.name || orgName;
+    }
+
+    if (!candidateEmail && offer.candidate) {
+      const cand = await prisma.candidateProfile.findFirst({
+        where: {
+          OR: [
+            { fullName: { contains: offer.candidate } },
+            { user: { email: { contains: offer.candidate } } },
+          ],
+        },
+        include: { user: { select: { email: true } } },
+      });
+      candidateEmail = cand?.user?.email || (offer.candidate.includes('@') ? offer.candidate : null);
+      candidateName = cand?.fullName || candidateName;
+    }
+
+    if (orgId && orgName === 'HCM Cloud') {
+      const org = await prisma.organization.findUnique({ where: { id: orgId }, select: { name: true } });
+      if (org?.name) orgName = org.name;
+    }
+
+    if (!isDeliverableEmail(candidateEmail)) {
+      console.warn(`[OfferEmail] Skipped: no valid deliverable email for "${candidateName}"`);
+      return { success: false, skipped: true };
+    }
+
+    const portalUrl = `${getEmailClientUrl()}/candidate/offers`;
+    const pdfBuffer = await generateOfferLetterPdfBuffer(offer, orgName);
+    const safeName = String(candidateName).replace(/[^a-zA-Z0-9_-]/g, '_') || 'Candidate';
+
+    return await sendEmail({
+      to: candidateEmail,
+      subject: `Offer Letter: ${offer.role || 'Position'} at ${orgName}`,
+      text: `Dear ${candidateName},\n\nCongratulations! We are pleased to offer you the position of ${offer.role} at ${orgName}.\n\nCompensation: ${offer.salary || 'As discussed'}\nJoining Date: ${offer.joiningDate || 'TBD'}\n\nPlease find your Offer Letter attached and review/accept it on the Candidate Portal: ${portalUrl}\n\nBest regards,\nHR Team`,
+      html: `
+        <div style="font-family: Arial, sans-serif; color: #1e293b; max-width: 600px; line-height: 1.6;">
+          <h2 style="color: #4f46e5;">Congratulations, ${candidateName}!</h2>
+          <p>We are pleased to extend an offer of employment for the role of <strong>${offer.role}</strong> at <strong>${orgName}</strong>.</p>
+          <ul>
+            <li><strong>Compensation:</strong> ${offer.salary || 'As discussed'}</li>
+            <li><strong>Expected Joining Date:</strong> ${offer.joiningDate || 'To be confirmed'}</li>
+          </ul>
+          <p>Your official Offer Letter PDF is attached to this email. You can also review and accept your offer directly on the portal:</p>
+          <p><a href="${portalUrl}" style="display:inline-block;padding:10px 18px;background:#4f46e5;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;">Review &amp; Accept Offer</a></p>
+          <p style="font-size:12px;color:#64748b;">Or open: ${portalUrl}</p>
+        </div>
+      `,
+      attachments: [{ filename: `Offer_Letter_${safeName}.pdf`, content: pdfBuffer }],
+    });
+  } catch (err) {
+    console.error('[OfferEmail] Failed to send offer letter email:', err.message);
+    return { success: false, error: err.message };
+  }
+};
+
+/**
+ * Dispatches interview invite/reschedule emails to both candidate and interviewer.
+ */
+const dispatchInterviewEmails = async (interview, { fallbackCandidate = '', fallbackRole = '', isReschedule = false } = {}) => {
+  const candidateEmail = interview.application?.candidate?.user?.email;
+  const candidateName = interview.application?.candidate?.fullName || fallbackCandidate || 'Candidate';
+  const jobTitle = interview.application?.jobPost?.title || fallbackRole || 'Open Position';
+  const formattedDateTime = new Date(interview.dateTime).toLocaleString('en-US', {
+    dateStyle: 'medium',
+    timeStyle: 'short'
+  });
+  const portalInterviewsUrl = `${getEmailClientUrl()}/candidate/interviews`;
+  const heading = isReschedule ? 'Interview Updated / Rescheduled' : 'Interview Confirmation';
+  const subjectPrefix = isReschedule ? 'Interview Rescheduled' : 'Interview Scheduled';
+
+  if (isDeliverableEmail(candidateEmail)) {
+    await sendEmail({
+      to: candidateEmail,
+      subject: `${subjectPrefix}: ${jobTitle} — ${interview.round}`,
+      text: `Hi ${candidateName},\n\nYour ${interview.round} (${interview.type}) for ${jobTitle} has been ${isReschedule ? 'updated' : 'scheduled'}.\n\nDate & Time: ${formattedDateTime}\nInterviewer: ${interview.interviewer?.fullName || 'Hiring Team'}\n${interview.meetingLink ? `Meeting Link: ${interview.meetingLink}\n` : ''}\nView details on your portal: ${portalInterviewsUrl}\n\nBest regards,\nHR Team`,
+      html: `
+        <div style="font-family: Arial, sans-serif; color: #1e293b; max-width: 600px; line-height: 1.6;">
+          <h2 style="color: #4f46e5;">${heading}</h2>
+          <p>Hi <strong>${candidateName}</strong>,</p>
+          <p>Your interview for <strong>${jobTitle}</strong> has been ${isReschedule ? 'updated' : 'scheduled'}:</p>
+          <ul>
+            <li><strong>Round:</strong> ${interview.round} (${interview.type})</li>
+            <li><strong>Date &amp; Time:</strong> ${formattedDateTime}</li>
+            <li><strong>Interviewer:</strong> ${interview.interviewer?.fullName || 'Hiring Team'}</li>
+            ${interview.meetingLink ? `<li><strong>Meeting Link:</strong> <a href="${interview.meetingLink}">${interview.meetingLink}</a></li>` : ''}
+          </ul>
+          <p><a href="${portalInterviewsUrl}" style="display:inline-block;padding:10px 18px;background:#4f46e5;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;">View Interview Details</a></p>
+        </div>
+      `,
+    });
+  }
+
+  const interviewerEmail = interview.interviewer?.user?.email;
+  if (isDeliverableEmail(interviewerEmail)) {
+    await sendEmail({
+      to: interviewerEmail,
+      subject: `${isReschedule ? 'Interview Rescheduled' : 'Interview Assignment'}: ${candidateName} (${jobTitle})`,
+      text: `Hi ${interview.interviewer?.fullName || 'Interviewer'},\n\nInterview details for ${candidateName} (${jobTitle}) have been ${isReschedule ? 'updated' : 'assigned to you'}.\n\nRound: ${interview.round} (${interview.type})\nDate & Time: ${formattedDateTime}\n${interview.meetingLink ? `Meeting Link: ${interview.meetingLink}\n` : ''}\nBest regards,\nHR Team`,
+      html: `
+        <div style="font-family: Arial, sans-serif; color: #1e293b; max-width: 600px; line-height: 1.6;">
+          <h2 style="color: #4f46e5;">${isReschedule ? 'Interview Rescheduled' : 'Interview Assignment'}</h2>
+          <p>Hi <strong>${interview.interviewer?.fullName || 'Interviewer'}</strong>,</p>
+          <p>Interview details for <strong>${candidateName}</strong>:</p>
+          <ul>
+            <li><strong>Candidate:</strong> ${candidateName}</li>
+            <li><strong>Role:</strong> ${jobTitle}</li>
+            <li><strong>Round:</strong> ${interview.round} (${interview.type})</li>
+            <li><strong>Date &amp; Time:</strong> ${formattedDateTime}</li>
+            ${interview.meetingLink ? `<li><strong>Meeting Link:</strong> <a href="${interview.meetingLink}">${interview.meetingLink}</a></li>` : ''}
+          </ul>
+        </div>
+      `,
+    });
+  }
+};
+
+const buildOnboardingPacketEmail = ({ name, role, department, joiningDate, orgName = 'HCM Cloud' }) => {
+  const clientUrl = getEmailClientUrl();
+  const portalUrl = `${clientUrl}/login`;
+  const docsUrl = `${clientUrl}/employee/documents`;
+  return {
+    subject: `Welcome & Onboarding Packet: ${role || 'New Hire'} at ${orgName}`,
+    text: `Hi ${name},\n\nWelcome to ${orgName} as ${role || 'a team member'}! Your onboarding packet is ready.\n\nPlease log in (${portalUrl}) and complete your KYC & pre-joining forms (${docsUrl}):\n1. Identity & Address Proof (ID / Passport / PAN)\n2. Educational & Prior Employment Documents\n3. Bank Account & Tax Details\n\nExpected Joining Date: ${joiningDate || 'TBD'}\nDepartment: ${department || 'General'}\n\nBest regards,\nHR Team`,
+    html: `
+      <div style="font-family: Arial, sans-serif; color: #1e293b; max-width: 600px; line-height: 1.6;">
+        <h2 style="color: #4f46e5;">Welcome to ${orgName}, ${name}!</h2>
+        <p>We are excited to have you join us as <strong>${role || 'Team Member'}</strong>${department ? ` in <strong>${department}</strong>` : ''}.</p>
+        <p><strong>Expected Joining Date:</strong> ${joiningDate || 'To be confirmed'}</p>
+        <p>Your <strong>Onboarding Packet</strong> is ready. Please log in to submit your KYC &amp; pre-joining documents:</p>
+        <ul>
+          <li>Government ID &amp; Address Verification</li>
+          <li>Educational Certificates &amp; Experience Letters</li>
+          <li>Bank Account &amp; Payroll Details</li>
+        </ul>
+        <p>
+          <a href="${portalUrl}" style="display:inline-block;padding:10px 18px;background:#4f46e5;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;">Open Onboarding Portal</a>
+        </p>
+        <p style="font-size:12px;color:#64748b;">Documents link: ${docsUrl}</p>
+      </div>
+    `,
+  };
+};
 
 // ─────────────────────────────────────────
 // JOB POSTS
@@ -388,7 +621,7 @@ const getInterviews = async (req, res, next) => {
             jobPost: { select: { title: true } },
           },
         },
-        interviewer: { select: { fullName: true, employeeId: true } },
+        interviewer: { select: { fullName: true, employeeId: true, user: { select: { email: true } } } },
       },
       orderBy: { dateTime: 'asc' },
     });
@@ -551,7 +784,7 @@ const scheduleInterview = async (req, res, next) => {
             jobPost: { select: { title: true } },
           },
         },
-        interviewer: { select: { fullName: true, employeeId: true } },
+        interviewer: { select: { fullName: true, employeeId: true, user: { select: { email: true } } } },
       },
     });
 
@@ -583,6 +816,9 @@ const scheduleInterview = async (req, res, next) => {
           link: '/employee/dashboard'
         });
       }
+
+      // Send Outbound Emails to Candidate & Interviewer
+      await dispatchInterviewEmails(interview, { fallbackCandidate: candidate, fallbackRole: role, isReschedule: false });
     } catch (notifErr) {
       console.error('Failed to trigger interview schedule notifications:', notifErr);
     }
@@ -624,7 +860,7 @@ const updateInterview = async (req, res, next) => {
             jobPost: { select: { title: true } },
           },
         },
-        interviewer: { select: { fullName: true, employeeId: true } },
+        interviewer: { select: { fullName: true, employeeId: true, user: { select: { email: true } } } },
       },
     });
 
@@ -640,6 +876,15 @@ const updateInterview = async (req, res, next) => {
           where: { id: updated.applicationId },
           data: { status: 'OFFERED' }
         }).catch(() => {});
+      }
+    }
+
+    if (dateTime || date || time || meetingLink !== undefined || round || type || interviewerId) {
+      const statusLower = (updated.status || '').toLowerCase();
+      if (statusLower !== 'cancelled' && statusLower !== 'completed') {
+        await dispatchInterviewEmails(updated, { fallbackCandidate: candidate, isReschedule: true }).catch((e) => {
+          console.error('Failed to send interview reschedule email:', e.message);
+        });
       }
     }
 
@@ -1366,6 +1611,11 @@ const createOffer = async (req, res, next) => {
       }
     }
 
+    if ((offer.status || '').toLowerCase() === 'sent') {
+      const orgId = req.user?.organizationId || req.tenant?.id || null;
+      await dispatchOfferEmail(offer, resolvedAppId, orgId);
+    }
+
     return res.status(201).json({ success: true, data: offer });
   } catch (err) { next(err); }
 };
@@ -1375,6 +1625,8 @@ const updateOffer = async (req, res, next) => {
   try {
     const { candidate, role, salary, joiningDate, status, sentDate, letterContent, applicationId } = req.body;
     
+    const previousOffer = await prisma.offer.findUnique({ where: { id: req.params.id }, select: { status: true } });
+
     const offer = await prisma.offer.update({
       where: { id: req.params.id },
       data: {
@@ -1388,6 +1640,11 @@ const updateOffer = async (req, res, next) => {
         ...(applicationId ? { applicationId } : {})
       }
     });
+
+    if ((status || '').toLowerCase() === 'sent') {
+      const orgId = req.user?.organizationId || req.tenant?.id || null;
+      await dispatchOfferEmail(offer, offer.applicationId || applicationId, orgId);
+    }
 
     if (status === 'Accepted') {
       let resolvedAppId = offer.applicationId || applicationId;
@@ -1483,6 +1740,22 @@ const createOnboardingTask = async (req, res, next) => {
         avatar
       }
     });
+
+    if (isDeliverableEmail(task.email)) {
+      const orgId = req.user?.organizationId || req.tenant?.id || null;
+      const org = orgId ? await prisma.organization.findUnique({ where: { id: orgId }, select: { name: true } }).catch(() => null) : null;
+      const packetEmail = buildOnboardingPacketEmail({
+        name: task.name,
+        role: task.role,
+        department: task.department,
+        joiningDate: task.joiningDate,
+        orgName: org?.name || 'HCM Cloud',
+      });
+      await sendEmail({ to: task.email, ...packetEmail }).catch((e) => {
+        console.error('[OnboardingEmail] Failed to send initial packet:', e.message);
+      });
+    }
+
     return res.status(201).json({ success: true, data: task });
   } catch (err) { next(err); }
 };
@@ -1544,20 +1817,29 @@ const sendWelcomeEmailAll = async (req, res, next) => {
     if (!ids || !ids.length) return res.status(400).json({ success: false, message: 'No candidate IDs provided' });
     
     const tasks = await prisma.onboarding.findMany({ where: { id: { in: ids } } });
+    const orgId = req.user?.organizationId || req.tenant?.id || null;
+    const org = orgId ? await prisma.organization.findUnique({ where: { id: orgId }, select: { name: true } }).catch(() => null) : null;
+    const orgName = org?.name || 'HCM Cloud';
     
     let sent = 0;
     const failed = [];
     for (const task of tasks) {
-      if (task.email) {
+      if (isDeliverableEmail(task.email)) {
+        const packetEmail = buildOnboardingPacketEmail({
+          name: task.name,
+          role: task.role,
+          department: task.department,
+          joiningDate: task.joiningDate,
+          orgName,
+        });
         const result = await sendEmail({
           to: task.email,
-          subject: `Welcome to the team, ${task.name}!`,
-          text: `Hi ${task.name},\n\nWe are excited to welcome you to the team as our new ${task.role}. Your onboarding process has started.\n\nBest,\nHR Team`
+          ...packetEmail,
         });
         if (result.success) sent += 1;
         else failed.push({ id: task.id, email: task.email, error: result.error });
       } else {
-        failed.push({ id: task.id, email: null, error: 'Candidate email is missing.' });
+        failed.push({ id: task.id, email: null, error: 'Candidate email is missing or invalid.' });
       }
     }
     

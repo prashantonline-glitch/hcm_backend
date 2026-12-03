@@ -1306,7 +1306,7 @@ model SalaryComponent {
   organizationId         String
   organization           Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   name                   String
-  code                   String       @unique
+  code                   String
   category               String       @default("Earning") // Earning, Deduction, Employer Contribution, Reimbursement, Variable Pay, Benefit
   calculationType        String       @default("Fixed") // Fixed, Percentage, Formula, Slab, Auto Balance, Manual, Variable
   calculationBase        String? // CTC, Basic, Gross, Net, Another Component Code

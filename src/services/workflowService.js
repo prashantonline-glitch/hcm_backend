@@ -1,6 +1,6 @@
 const prisma = require('../config/prisma');
 const { createNotification } = require('../utils/notificationHelper');
-const { sendEmail } = require('../utils/emailService');
+const { sendEmail, getEmailClientUrl } = require('../utils/emailService');
 const { isWorkflowEnabled, startWorkflow } = require('./approval.service');
 
 const LifecycleEvents = {
@@ -390,10 +390,22 @@ const handleTransition = async (event, data, tx = prisma) => {
       await logAudit(candidateUser.id, 'EMPLOYEE_PROMOTED', `Candidate successfully promoted. Employee ID: ${employeeId}`);
 
       try {
+        const clientUrl = getEmailClientUrl();
+        const portalUrl = `${clientUrl}/login`;
+        const docsUrl = `${clientUrl}/employee/documents`;
         const welcomeEmailResult = await sendEmail({
           to: onboarding.email,
           subject: `Welcome to the team, ${onboarding.name}!`,
-          text: `Hi ${onboarding.name},\n\nWe are absolutely excited to welcome you to our team! Your account profile has been activated with Employee ID: ${employeeId}.\n\nBest regards,\nHR Team`
+          text: `Hi ${onboarding.name},\n\nWe are absolutely excited to welcome you to our team! Your account profile has been activated with Employee ID: ${employeeId}.\n\nPlease log in (${portalUrl}) and upload your KYC & pre-joining documents (${docsUrl}).\n\nBest regards,\nHR Team`,
+          html: `
+            <div style="font-family: Arial, sans-serif; color: #1e293b; max-width: 600px; line-height: 1.6;">
+              <h2 style="color: #4f46e5;">Welcome to the team, ${onboarding.name}!</h2>
+              <p>Your account profile has been activated with Employee ID: <strong>${employeeId}</strong>.</p>
+              <p>Please log in to complete your KYC &amp; pre-joining forms:</p>
+              <p><a href="${portalUrl}" style="display:inline-block;padding:10px 18px;background:#4f46e5;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;">Open Employee Portal</a></p>
+              <p style="font-size:12px;color:#64748b;">Documents &amp; KYC link: ${docsUrl}</p>
+            </div>
+          `,
         });
         if (!welcomeEmailResult.success) {
           console.error('Welcome email was rejected by the provider:', welcomeEmailResult.error);

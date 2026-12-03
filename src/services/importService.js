@@ -212,7 +212,12 @@ const executeImport = async (validData, entity, context) => {
 
             // Check if employeeId already exists in DB — skip to prevent unique constraint error
             if (empId) {
-              const existingEmpId = await prisma.employeeProfile.findUnique({ where: { employeeId: empId } });
+              const existingEmpId = await prisma.employeeProfile.findFirst({
+                where: {
+                  employeeId: empId,
+                  ...(context?.organizationId ? { organizationId: context.organizationId } : {})
+                }
+              });
               if (existingEmpId) {
                 console.warn(`[IMPORT] Skipping employee ${email}: Employee ID "${empId}" already exists in DB`);
                 continue;

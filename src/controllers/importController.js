@@ -43,6 +43,24 @@ function findEmployeeByFuzzyId(userIdVal, allEmployees) {
   return null;
 }
 
+async function resolveOrganizationId(req) {
+  let organizationId = req.user?.organizationId || req.tenant?.id;
+  if (!organizationId) {
+    const defaultOrg = await prisma.organization.findFirst({ select: { id: true } });
+    organizationId = defaultOrg?.id || null;
+  }
+  return organizationId;
+}
+
+async function findExistingProfileByEmployeeId(empId, organizationId) {
+  return prisma.employeeProfile.findFirst({
+    where: {
+      employeeId: empId,
+      ...(organizationId ? { organizationId } : {})
+    }
+  });
+}
+
 const previewImport = async (req, res, next) => {
   try {
     const { entity } = req.params;
@@ -90,6 +108,7 @@ const previewImport = async (req, res, next) => {
 
     // 5. Check for duplicate users/employees (by email)
     if (entity === 'users' || entity === 'employees') {
+      const organizationId = await resolveOrganizationId(req);
       const newValidRows = [];
       const seenEmails = new Set();
 
@@ -134,7 +153,7 @@ const previewImport = async (req, res, next) => {
         // Check if employeeId already exists in DB
         const empId = String(row.employeeId || '').trim();
         if (empId) {
-          const existingProfile = await prisma.employeeProfile.findUnique({ where: { employeeId: empId } });
+          const existingProfile = await findExistingProfileByEmployeeId(empId, organizationId);
           if (existingProfile) {
             invalidRows.push(row);
             errors.push({
@@ -236,7 +255,7 @@ const previewImport = async (req, res, next) => {
 };
 
 // Shared helper: filters validRows through the same checks as preview
-async function filterValidRows(validRows, entity) {
+async function filterValidRows(validRows, entity, organizationId) {
   if (['leave', 'attendance', 'payroll'].includes(entity)) {
     const allEmployees = await prisma.employeeProfile.findMany({ include: { user: true } });
     validRows = validRows.filter(row => {
@@ -262,7 +281,7 @@ async function filterValidRows(validRows, entity) {
       const existing = await prisma.user.findUnique({ where: { email } });
       let existingProfile = null;
       if (empId) {
-        existingProfile = await prisma.employeeProfile.findUnique({ where: { employeeId: empId } });
+        existingProfile = await findExistingProfileByEmployeeId(empId, organizationId);
       }
       
       if (!existing && !existingProfile) filtered.push(row);
@@ -285,15 +304,11 @@ const processImport = async (req, res, next) => {
     const { mappedData } = mapColumns(rows, entity);
     let { validRows } = validateData(mappedData, entity);
 
-    // Re-run the same validation as preview to filter out invalid rows
-    validRows = await filterValidRows(validRows, entity);
-
     // Inject Context (from req.user assigned by auth middleware with robust fallback)
-    let organizationId = req.user?.organizationId || req.tenant?.id;
-    if (!organizationId) {
-      const defaultOrg = await prisma.organization.findFirst({ select: { id: true } });
-      organizationId = defaultOrg?.id || null;
-    }
+    const organizationId = await resolveOrganizationId(req);
+
+    // Re-run the same validation as preview to filter out invalid rows
+    validRows = await filterValidRows(validRows, entity, organizationId);
 
     const context = {
       organizationId,
