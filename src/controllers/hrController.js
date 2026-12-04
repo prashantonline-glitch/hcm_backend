@@ -20,60 +20,150 @@ const isDeliverableEmail = (email) => Boolean(email && typeof email === 'string'
 const generateOfferLetterPdfBuffer = (offer, orgName = 'HCM Cloud') => {
   return new Promise((resolve, reject) => {
     try {
-      const doc = new PDFDocument({ margin: 50, size: 'A4' });
+      const doc = new PDFDocument({ margin: 45, size: 'A4' });
       const chunks = [];
       doc.on('data', (chunk) => chunks.push(chunk));
       doc.on('end', () => resolve(Buffer.concat(chunks)));
       doc.on('error', reject);
 
-      doc.fontSize(20).fillColor('#4f46e5').text(orgName, { align: 'left' });
-      doc.moveDown(0.3);
-      doc.fontSize(10).fillColor('#64748b').text('OFFICIAL OFFER OF EMPLOYMENT');
-      doc.moveTo(50, doc.y + 8).lineTo(545, doc.y + 8).strokeColor('#e2e8f0').stroke();
-      doc.moveDown(1.5);
+      const pageW = doc.page.width;
+      const contentW = pageW - 90;
+      const issueDate = offer.sentDate || new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+      const candidateName = offer.candidate || 'Candidate';
+      const roleTitle = offer.role || 'Team Member';
+      const joiningDate = offer.joiningDate || 'To be confirmed';
+      const numericCtc = Number(String(offer.salary || '').replace(/[^0-9.]/g, ''));
+      const formattedCtc = Number.isFinite(numericCtc) && numericCtc > 0
+        ? `$${numericCtc.toLocaleString()}`
+        : (offer.salary || 'As discussed');
 
-      doc.fontSize(11).fillColor('#0f172a').text(`Date: ${offer.sentDate || new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`);
-      doc.moveDown(0.8);
-      doc.fontSize(12).text(`Dear ${offer.candidate || 'Candidate'},`);
-      doc.moveDown(0.8);
+      // Top accent bar
+      doc.rect(0, 0, pageW, 8).fill('#4f46e5');
 
-      if (offer.letterContent && offer.letterContent.trim()) {
-        doc.fontSize(10.5).fillColor('#334155').text(offer.letterContent.trim(), { lineGap: 4 });
+      // Letterhead
+      doc.font('Helvetica-Bold').fontSize(20).fillColor('#0f172a').text(orgName, 45, 28);
+      doc.font('Helvetica-Bold').fontSize(9).fillColor('#4f46e5').text('OFFICIAL OFFER OF EMPLOYMENT', 45, 53, { characterSpacing: 1.2 });
+
+      doc.font('Helvetica').fontSize(9.5).fillColor('#64748b').text(`Date: ${issueDate}`, 45, 32, { width: contentW, align: 'right' });
+      doc.text(`Ref: OFF-${String(offer.id || 'NEW').slice(0, 8).toUpperCase()}`, 45, 46, { width: contentW, align: 'right' });
+
+      doc.moveTo(45, 74).lineTo(pageW - 45, 74).lineWidth(1).strokeColor('#e2e8f0').stroke();
+
+      // Subject banner
+      doc.roundedRect(45, 88, contentW, 28, 6).fill('#f8fafc');
+      doc.rect(45, 88, 4, 28).fill('#4f46e5');
+      doc.font('Helvetica-Bold').fontSize(10.5).fillColor('#0f172a').text(
+        `EMPLOYMENT OFFER: ${String(roleTitle).toUpperCase()}`,
+        58,
+        97
+      );
+
+      // Greeting & intro
+      let y = 132;
+      doc.font('Helvetica-Bold').fontSize(11).fillColor('#0f172a').text(`Dear ${candidateName},`, 45, y);
+      y += 20;
+
+      const rawLetter = String(offer.letterContent || '').trim();
+      const isAutoPlainText = !rawLetter || rawLetter.includes('Annual CTC Compensation Breakup') || rawLetter.startsWith(`Dear ${candidateName}`);
+
+      if (!isAutoPlainText && rawLetter) {
+        const cleaned = rawLetter.replace(new RegExp(`^Dear\\s+${candidateName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')},?\\s*`, 'i'), '');
+        doc.font('Helvetica').fontSize(10).fillColor('#334155').text(cleaned, 45, y, { width: contentW, lineGap: 4 });
+        y = doc.y + 16;
       } else {
-        doc.fontSize(10.5).fillColor('#334155').text(
-          `We are pleased to extend an offer of employment to you for the position of ${offer.role || 'Team Member'} at ${orgName}.`,
-          { lineGap: 4 }
+        doc.font('Helvetica').fontSize(10).fillColor('#334155').text(
+          `We are delighted to extend this formal offer of employment for the position of ${roleTitle} at ${orgName}. Your skills, experience, and enthusiasm stood out during our selection process, and we are excited to welcome you to our team.`,
+          45,
+          y,
+          { width: contentW, lineGap: 4 }
         );
-        doc.moveDown(0.8);
-        doc.text(`Proposed Annual Compensation (CTC): ${offer.salary || 'As discussed'}`, { lineGap: 4 });
-        doc.text(`Expected Joining Date: ${offer.joiningDate || 'To be confirmed'}`, { lineGap: 4 });
+        y = doc.y + 14;
 
-        const numericCtc = Number(String(offer.salary || '').replace(/[^0-9.]/g, ''));
+        // Position & Compensation Summary Card
+        doc.roundedRect(45, y, contentW, 64, 6).fillAndStroke('#f8fafc', '#e2e8f0');
+        doc.font('Helvetica-Bold').fontSize(8.5).fillColor('#4f46e5').text('POSITION & JOINING SUMMARY', 58, y + 10, { characterSpacing: 0.8 });
+
+        const col2X = 45 + contentW / 2;
+        doc.font('Helvetica').fontSize(8.5).fillColor('#64748b').text('Position / Role', 58, y + 26);
+        doc.font('Helvetica-Bold').fontSize(10).fillColor('#0f172a').text(roleTitle, 58, y + 38);
+
+        doc.font('Helvetica').fontSize(8.5).fillColor('#64748b').text('Annual Compensation (CTC)', col2X, y + 26);
+        doc.font('Helvetica-Bold').fontSize(10).fillColor('#0f172a').text(formattedCtc, col2X, y + 38);
+
+        y += 74;
+        doc.roundedRect(45, y, contentW, 38, 6).fillAndStroke('#ffffff', '#e2e8f0');
+        doc.font('Helvetica').fontSize(8.5).fillColor('#64748b').text('Expected Joining Date', 58, y + 8);
+        doc.font('Helvetica-Bold').fontSize(9.5).fillColor('#0f172a').text(joiningDate, 58, y + 20);
+        doc.font('Helvetica').fontSize(8.5).fillColor('#64748b').text('Employment Type', col2X, y + 8);
+        doc.font('Helvetica-Bold').fontSize(9.5).fillColor('#0f172a').text('Full-Time', col2X, y + 20);
+
+        y += 54;
+
+        // CTC Breakup Table
         if (Number.isFinite(numericCtc) && numericCtc > 0) {
           const basic = Math.round(numericCtc * 0.5);
           const hra = Math.round(numericCtc * 0.2);
           const special = Math.round(numericCtc * 0.18);
           const pf = Math.max(0, numericCtc - basic - hra - special);
-          doc.moveDown(0.8);
-          doc.fontSize(11).fillColor('#0f172a').text('Compensation Breakup (Annual):');
-          doc.fontSize(10).fillColor('#334155');
-          doc.text(`• Basic Salary (50%): ${basic.toLocaleString()}`);
-          doc.text(`• House Rent Allowance (20%): ${hra.toLocaleString()}`);
-          doc.text(`• Special Allowance (18%): ${special.toLocaleString()}`);
-          doc.text(`• Employer PF & Retirals (12%): ${pf.toLocaleString()}`);
-          doc.text(`• Total Annual CTC: ${numericCtc.toLocaleString()}`);
+
+          const rows = [
+            ['Basic Salary (50%)', `$${Math.round(basic / 12).toLocaleString()}`, `$${basic.toLocaleString()}`],
+            ['House Rent Allowance (20%)', `$${Math.round(hra / 12).toLocaleString()}`, `$${hra.toLocaleString()}`],
+            ['Special Allowance (18%)', `$${Math.round(special / 12).toLocaleString()}`, `$${special.toLocaleString()}`],
+            ['Employer PF & Retirals (12%)', `$${Math.round(pf / 12).toLocaleString()}`, `$${pf.toLocaleString()}`],
+          ];
+
+          doc.font('Helvetica-Bold').fontSize(9).fillColor('#0f172a').text('COMPENSATION BREAKUP', 45, y, { characterSpacing: 0.6 });
+          y += 14;
+
+          // Table header
+          doc.rect(45, y, contentW, 22).fill('#f1f5f9');
+          doc.font('Helvetica-Bold').fontSize(8.5).fillColor('#475569');
+          doc.text('COMPONENT', 56, y + 7);
+          doc.text('MONTHLY', 320, y + 7, { width: 90, align: 'right' });
+          doc.text('ANNUAL', 425, y + 7, { width: 105, align: 'right' });
+          y += 22;
+
+          rows.forEach(([label, monthly, annual]) => {
+            doc.rect(45, y, contentW, 22).strokeColor('#e2e8f0').lineWidth(0.5).stroke();
+            doc.font('Helvetica').fontSize(9.5).fillColor('#334155').text(label, 56, y + 6);
+            doc.text(monthly, 320, y + 6, { width: 90, align: 'right' });
+            doc.font('Helvetica-Bold').text(annual, 425, y + 6, { width: 105, align: 'right' });
+            y += 22;
+          });
+
+          // Total row
+          doc.rect(45, y, contentW, 24).fill('#eef2ff');
+          doc.font('Helvetica-Bold').fontSize(9.5).fillColor('#3730a3');
+          doc.text('Total Cost to Company (CTC)', 56, y + 7);
+          doc.text(`$${Math.round(numericCtc / 12).toLocaleString()}`, 320, y + 7, { width: 90, align: 'right' });
+          doc.text(`$${numericCtc.toLocaleString()}`, 425, y + 7, { width: 105, align: 'right' });
+          y += 38;
         }
 
-        doc.moveDown(0.8);
-        doc.text(
-          'Please log in to the Candidate Portal to review the full offer details and confirm your acceptance.',
-          { lineGap: 4 }
-        );
+        // Terms & Conditions
+        doc.font('Helvetica-Bold').fontSize(9).fillColor('#0f172a').text('KEY TERMS & NEXT STEPS', 45, y, { characterSpacing: 0.6 });
+        y += 14;
+        doc.font('Helvetica').fontSize(9).fillColor('#475569');
+        doc.text('• This offer is contingent upon successful completion of pre-employment background and document verification.', 45, y, { width: contentW, lineGap: 3 });
+        y = doc.y + 4;
+        doc.text('• Please review and digitally accept this offer via the Candidate Portal to initiate your onboarding.', 45, y, { width: contentW, lineGap: 3 });
+        y = doc.y + 22;
       }
 
-      doc.moveDown(2);
-      doc.fontSize(10.5).fillColor('#0f172a').text('Sincerely,');
-      doc.text(`HR Team — ${orgName}`);
+      // Signatory & Acceptance Footer
+      const sigY = Math.max(y, 670);
+      doc.moveTo(45, sigY).lineTo(pageW - 45, sigY).lineWidth(0.75).strokeColor('#e2e8f0').stroke();
+
+      doc.font('Helvetica').fontSize(9).fillColor('#64748b').text('Authorized Signatory', 45, sigY + 14);
+      doc.font('Helvetica-Bold').fontSize(10).fillColor('#0f172a').text(`HR Team — ${orgName}`, 45, sigY + 28);
+      doc.font('Helvetica').fontSize(8.5).fillColor('#4f46e5').text('Digitally Issued via HCM Cloud', 45, sigY + 42);
+
+      const rightX = 45 + contentW - 190;
+      doc.font('Helvetica').fontSize(9).fillColor('#64748b').text('Candidate Acceptance', rightX, sigY + 14);
+      doc.moveTo(rightX, sigY + 42).lineTo(pageW - 45, sigY + 42).lineWidth(0.75).strokeColor('#cbd5e1').stroke();
+      doc.font('Helvetica').fontSize(8.5).fillColor('#64748b').text(`${candidateName}  •  Date`, rightX, sigY + 46);
+
       doc.end();
     } catch (err) {
       reject(err);
@@ -1585,18 +1675,35 @@ const createOffer = async (req, res, next) => {
       if (matchedApp) resolvedAppId = matchedApp.id;
     }
 
-    const offer = await prisma.offer.create({
-      data: {
-        applicationId: resolvedAppId || null,
-        candidate,
-        role,
-        salary: salary || '',
-        joiningDate: joiningDate || '',
-        status: status || 'Sent',
-        sentDate: sentDate || new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
-        letterContent: letterContent || null
-      }
-    });
+    const offerData = {
+      applicationId: resolvedAppId || null,
+      candidate,
+      role,
+      salary: salary || '',
+      joiningDate: joiningDate || '',
+      status: status || 'Sent',
+      sentDate: sentDate || new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+      letterContent: letterContent || null
+    };
+
+    const existingOffer = resolvedAppId
+      ? await prisma.offer.findUnique({ where: { applicationId: resolvedAppId } })
+      : null;
+
+    const offer = existingOffer
+      ? await prisma.offer.update({
+          where: { id: existingOffer.id },
+          data: {
+            candidate: offerData.candidate,
+            role: offerData.role,
+            salary: offerData.salary,
+            joiningDate: offerData.joiningDate,
+            status: offerData.status,
+            sentDate: offerData.sentDate,
+            ...(offerData.letterContent ? { letterContent: offerData.letterContent } : {})
+          }
+        })
+      : await prisma.offer.create({ data: offerData });
 
     if (resolvedAppId) {
       const { handleTransition, LifecycleEvents } = require('../services/workflowService');
@@ -1756,6 +1863,14 @@ const createOnboardingTask = async (req, res, next) => {
       });
     }
 
+    const { triggerITProvisioningWorkflow } = require('./approvalWorkflow.controller');
+    await triggerITProvisioningWorkflow({
+      orgId: req.user?.organizationId || req.tenant?.id || null,
+      employeeName: task.name,
+      role: task.role,
+      joiningDate: task.joiningDate,
+    }).catch(() => {});
+
     return res.status(201).json({ success: true, data: task });
   } catch (err) { next(err); }
 };
@@ -1891,5 +2006,6 @@ module.exports = {
   promoteCandidate,
   confirmEmployeeProbation, extendEmployeeProbation,
   initiateTermination, getExitsList, updateClearanceStatus, finalizeExit, triggerScheduledTerminationsSweep,
-  reviewResignationHr
+  reviewResignationHr,
+  generateOfferLetterPdfBuffer
 };

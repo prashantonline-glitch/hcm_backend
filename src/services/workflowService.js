@@ -136,6 +136,14 @@ const handleTransition = async (event, data, tx = prisma) => {
       });
 
       await logAudit(candidateUser.id, 'OFFER_ACCEPTED', `Candidate accepted offer for application: ${applicationId}`);
+
+      const { triggerITProvisioningWorkflow } = require('../controllers/approvalWorkflow.controller');
+      await triggerITProvisioningWorkflow({
+        orgId: app?.jobPost?.organizationId || candidateUser.organizationId || null,
+        employeeName: candidateProfile?.fullName || candidateUser.email,
+        role: app?.jobPost?.title || offer?.role,
+        joiningDate: offer?.joiningDate,
+      }).catch(() => {});
       break;
     }
 

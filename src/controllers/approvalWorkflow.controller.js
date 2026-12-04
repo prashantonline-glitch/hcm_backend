@@ -1,6 +1,151 @@
 const prisma = require('../config/prisma');
 const { validateWorkflow } = require('../services/workflowValidation.service');
 const approvalService = require('../services/approval.service');
+const { sendEmail, getEmailClientUrl } = require('../utils/emailService');
+const { createNotification } = require('../utils/notificationHelper');
+
+const resolveStepApproverUsers = async (step, orgId) => {
+  const roleVal = String(step?.approverRole || '').trim();
+  if (!roleVal) return [];
+
+  if (step.approverType === 'SPECIFIC_USER') {
+    const user = await prisma.user.findFirst({
+      where: {
+        OR: [{ email: roleVal }, { id: roleVal }],
+        ...(orgId ? { organizationId: orgId } : {})
+      },
+      select: { id: true, email: true, role: true, employeeProfile: { select: { fullName: true } } }
+    });
+    return user ? [user] : [];
+  }
+
+  if (step.approverType === 'ROLE') {
+    return prisma.user.findMany({
+      where: {
+        role: roleVal,
+        isActive: true,
+        ...(orgId ? { organizationId: orgId } : {})
+      },
+      select: { id: true, email: true, role: true, employeeProfile: { select: { fullName: true } } },
+      take: 10
+    });
+  }
+
+  if (step.approverType === 'CUSTOM_ROLE') {
+    return prisma.user.findMany({
+      where: {
+        isActive: true,
+        customRole: { name: roleVal },
+        ...(orgId ? { organizationId: orgId } : {})
+      },
+      select: { id: true, email: true, role: true, employeeProfile: { select: { fullName: true } } },
+      take: 10
+    });
+  }
+
+  return [];
+};
+
+const notifyWorkflowApprovers = async (workflow, orgId) => {
+  try {
+    if (!workflow?.isActive || !Array.isArray(workflow.steps)) return;
+    const seenUserIds = new Set();
+    const portalUrl = `${getEmailClientUrl()}/login`;
+
+    for (const step of workflow.steps) {
+      const users = await resolveStepApproverUsers(step, orgId);
+      for (const u of users) {
+        if (!u?.id || seenUserIds.has(u.id)) continue;
+        seenUserIds.add(u.id);
+        const displayName = u.employeeProfile?.fullName || u.email;
+
+        await createNotification({
+          userId: u.id,
+          title: 'Workflow Approver Assigned',
+          message: `You have been assigned as Step ${step.sequence} approver for "${workflow.name}" (${workflow.module}).`,
+          type: 'INFO',
+          link: '/employee/dashboard'
+        }).catch(() => {});
+
+        if (u.email && u.email.includes('@') && !u.email.endsWith('.local')) {
+          await sendEmail({
+            to: u.email,
+            subject: `Workflow Assigned: ${workflow.name} (${workflow.module})`,
+            text: `Hi ${displayName},\n\nYou have been assigned as Step ${step.sequence} approver for the "${workflow.name}" workflow (Module: ${workflow.module}).\n\nPortal: ${portalUrl}\n\nBest regards,\nHCM Admin`,
+            html: `
+              <div style="font-family: Arial, sans-serif; color: #1e293b; max-width: 560px; line-height: 1.6;">
+                <h2 style="color: #4f46e5;">Workflow Approver Assigned</h2>
+                <p>Hi <strong>${displayName}</strong>,</p>
+                <p>You have been assigned as <strong>Step ${step.sequence}</strong> approver for:</p>
+                <ul>
+                  <li><strong>Workflow:</strong> ${workflow.name}</li>
+                  <li><strong>Module:</strong> ${workflow.module}</li>
+                  <li><strong>Version:</strong> v${workflow.version}</li>
+                </ul>
+                <p><a href="${portalUrl}" style="display:inline-block;padding:10px 18px;background:#4f46e5;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;">Open HCM Portal</a></p>
+              </div>
+            `
+          }).catch((e) => console.error('[WorkflowNotify] Email failed:', e.message));
+        }
+      }
+    }
+  } catch (err) {
+    console.error('[WorkflowNotify] Failed to notify approvers:', err.message);
+  }
+};
+
+const triggerITProvisioningWorkflow = async ({ orgId, employeeName, role, joiningDate }) => {
+  try {
+    const workflow = await prisma.approvalWorkflow.findFirst({
+      where: {
+        ...(orgId ? { organizationId: orgId } : {}),
+        module: 'ITAdminProvisioning',
+        isActive: true,
+        status: 'Active'
+      },
+      include: { steps: { orderBy: { sequence: 'asc' } } }
+    });
+    if (!workflow || !workflow.steps?.length) return;
+
+    const firstStep = workflow.steps[0];
+    const approvers = await resolveStepApproverUsers(firstStep, orgId);
+    const portalUrl = `${getEmailClientUrl()}/login`;
+
+    for (const u of approvers) {
+      const displayName = u.employeeProfile?.fullName || u.email;
+      await createNotification({
+        userId: u.id,
+        title: 'IT & Admin Provisioning Required',
+        message: `New hire ${employeeName || 'Employee'} (${role || 'Staff'}) requires IT & Admin provisioning (laptop, email, access).`,
+        type: 'WARNING',
+        link: '/employee/dashboard'
+      }).catch(() => {});
+
+      if (u.email && u.email.includes('@') && !u.email.endsWith('.local')) {
+        await sendEmail({
+          to: u.email,
+          subject: `Action Required: IT & Admin Provisioning for ${employeeName || 'New Hire'}`,
+          text: `Hi ${displayName},\n\nA new hire requires IT & Admin provisioning under workflow "${workflow.name}":\n\nEmployee: ${employeeName || 'New Hire'}\nRole: ${role || 'Staff'}\nJoining Date: ${joiningDate || 'TBD'}\n\nPlease provision laptop, company email, and system access.\nPortal: ${portalUrl}`,
+          html: `
+            <div style="font-family: Arial, sans-serif; color: #1e293b; max-width: 560px; line-height: 1.6;">
+              <h2 style="color: #4f46e5;">IT &amp; Admin Provisioning Required</h2>
+              <p>Hi <strong>${displayName}</strong>,</p>
+              <p>Please complete new hire asset, email, and access setup under workflow <strong>${workflow.name}</strong>:</p>
+              <ul>
+                <li><strong>New Hire:</strong> ${employeeName || 'New Hire'}</li>
+                <li><strong>Role:</strong> ${role || 'Staff'}</li>
+                <li><strong>Joining Date:</strong> ${joiningDate || 'To be confirmed'}</li>
+              </ul>
+              <p><a href="${portalUrl}" style="display:inline-block;padding:10px 18px;background:#4f46e5;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;">Open HCM Portal</a></p>
+            </div>
+          `
+        }).catch((e) => console.error('[ITProvisioning] Email failed:', e.message));
+      }
+    }
+  } catch (err) {
+    console.error('[ITProvisioning] Trigger error:', err.message);
+  }
+};
 
 // Helper to resolve orgId
 const resolveOrgId = async (req) => {
@@ -131,6 +276,8 @@ const createWorkflow = async (req, res, next) => {
       `Created workflow "${newWorkflow.name}" (v${newWorkflow.version}) for module "${module}" with ${steps.length} steps.`
     );
 
+    await notifyWorkflowApprovers(newWorkflow, orgId);
+
     return res.status(201).json({ success: true, data: newWorkflow });
   } catch (err) { 
     console.error('Workflow creation error:', err);
@@ -201,6 +348,8 @@ const updateWorkflow = async (req, res, next) => {
       'WORKFLOW_UPDATED',
       `Updated workflow "${newWorkflow.name}" to version ${newWorkflow.version} for module "${module}".`
     );
+
+    await notifyWorkflowApprovers(newWorkflow, orgId || existing.organizationId);
 
     return res.status(200).json({ success: true, data: newWorkflow });
   } catch (err) {
@@ -400,6 +549,7 @@ module.exports = {
   approveEntity,
   rejectEntity,
   getTimeline,
-  getCurrentStep
+  getCurrentStep,
+  triggerITProvisioningWorkflow
 };
 

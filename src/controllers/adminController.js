@@ -1295,7 +1295,9 @@ const updateUser = async (req, res, next) => {
       include: { employeeProfile: true }
     });
 
-    const rawSalary = req.body.monthlyCTC ?? req.body.baseSalary ?? req.body.salary;
+    const rawSalary = (req.body.salary !== undefined && req.body.salary !== null && req.body.salary !== '')
+      ? req.body.salary
+      : (req.body.monthlyCTC ?? req.body.baseSalary);
     const salaryVal = rawSalary !== undefined && rawSalary !== null && rawSalary !== '' ? Number(rawSalary) : undefined;
 
     if (existingUser.employeeProfile && salaryVal !== undefined && !isNaN(salaryVal)) {
