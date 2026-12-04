@@ -6,13 +6,24 @@
 const express = require('express');
 const router = express.Router();
 
-const { login, register, getMe, changePassword, getMyPermissions, resetForgottenPassword } = require('../controllers/authController');
+const {
+  login,
+  register,
+  getMe,
+  changePassword,
+  getMyPermissions,
+  sendForgotPasswordOtp,
+  verifyForgotPasswordOtp,
+  resetForgottenPassword
+} = require('../controllers/authController');
 const { protect } = require('../middlewares/authMiddleware');
 const tenantGuard = require('../middlewares/tenantGuard');
 
 // Public Routes (login ke bina access)
 router.post('/login', login);         // POST /api/auth/login
 router.post('/register', register);   // POST /api/auth/register
+router.post('/forgot-password/send-otp', sendForgotPasswordOtp);       // POST /api/auth/forgot-password/send-otp
+router.post('/forgot-password/verify-otp', verifyForgotPasswordOtp);   // POST /api/auth/forgot-password/verify-otp
 router.post('/reset-forgotten-password', resetForgottenPassword); // POST /api/auth/reset-forgotten-password
 
 // Protected Routes (JWT token required)

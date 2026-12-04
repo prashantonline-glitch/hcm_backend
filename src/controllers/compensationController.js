@@ -140,7 +140,7 @@ exports.requestIncrement = async (req, res) => {
         await createNotification({
           userId: empProfile.manager.userId,
           title: 'Salary Increment Request',
-          message: `${empProfile.fullName} has requested a salary increment of ₹${Number(requestedSalary).toLocaleString()}. Reason: ${reason || 'Not specified'}.`,
+          message: `${empProfile.fullName} has requested a salary increment of $${Number(requestedSalary).toLocaleString()}. Reason: ${reason || 'Not specified'}.`,
           type: 'WARNING',
           link: '/manager/compensation'
         });
@@ -395,7 +395,7 @@ exports.approveHRIncrementRequest = async (req, res) => {
         await createNotification({
           userId: request.employee.userId,
           title: 'Salary Increment Approved',
-          message: `Your salary increment request has been approved by HR. Your new salary of ₹${Number(request.requestedSalary).toLocaleString()} is now effective.`,
+          message: `Your salary increment request has been approved by HR. Your new salary of $${Number(request.requestedSalary).toLocaleString()} is now effective.`,
           type: 'SUCCESS',
           link: '/employee/compensation'
         });

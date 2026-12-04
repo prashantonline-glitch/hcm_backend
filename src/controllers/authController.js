@@ -3,11 +3,17 @@
 // ============================================================
 
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 const prisma = require('../config/prisma');
 const { signToken } = require('../utils/jwtHelper');
 const { sendEmail, getEmailClientUrl } = require('../utils/emailService');
 const { z } = require('zod');
 const { ensureDefaultRoles, getRoleCustomName, DEFAULT_ROLES } = require('../utils/roleSeeder');
+
+// In-memory OTP store for Forgot Password (email -> { otp, expiresAt, attempts, verified })
+const forgotPasswordOtpStore = new Map();
+const OTP_TTL_MS = 10 * 60 * 1000;
+const MAX_OTP_ATTEMPTS = 5;
 
 // ---------- VALIDATION SCHEMAS (Zod) ----------
 const loginSchema = z.object({
@@ -593,16 +599,131 @@ const getMyPermissions = async (req, res, next) => {
   }
 };
 
-const resetForgottenPassword = async (req, res, next) => {
+const sendForgotPasswordOtp = async (req, res, next) => {
   try {
-    const { email, newPassword } = req.body;
-    if (!email || !newPassword) {
-      return res.status(400).json({ success: false, error: { message: 'Email and new password are required.' } });
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (!email) {
+      return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Email is required.' } });
     }
 
     const user = await prisma.user.findUnique({ where: { email } });
     if (!user) {
-      return res.status(404).json({ success: false, error: { message: 'User not found with this email.' } });
+      return res.status(404).json({
+        success: false,
+        error: {
+          code: 'USER_NOT_FOUND',
+          message: 'No account found with this email. Please register on the portal first.'
+        }
+      });
+    }
+
+    const otp = String(crypto.randomInt(100000, 1000000));
+    forgotPasswordOtpStore.set(email, {
+      otp,
+      expiresAt: Date.now() + OTP_TTL_MS,
+      attempts: 0,
+      verified: false
+    });
+
+    const emailResult = await sendEmail({
+      to: email,
+      subject: 'Your HCM.ai Password Reset Verification Code',
+      text: `Your 6-digit password reset OTP is: ${otp}\n\nThis code is valid for 10 minutes. If you did not request a password reset, please ignore this email.`,
+      html: `
+        <div style="font-family: Arial, sans-serif; color: #1e293b; max-width: 520px; line-height: 1.6;">
+          <h2 style="color: #4f46e5;">Password Reset Verification</h2>
+          <p>Use the 6-digit verification code below to reset your <strong>HCM.ai</strong> password:</p>
+          <div style="margin: 20px 0; padding: 16px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; text-align: center; font-size: 28px; font-weight: bold; letter-spacing: 8px; color: #0f172a;">
+            ${otp}
+          </div>
+          <p style="font-size: 13px; color: #64748b;">This code expires in <strong>10 minutes</strong>. If you didn't request this, you can safely ignore this email.</p>
+        </div>
+      `
+    });
+
+    if (!emailResult.success) {
+      return res.status(502).json({
+        success: false,
+        error: {
+          code: 'EMAIL_DELIVERY_FAILED',
+          message: emailResult.error || 'Failed to send verification email. Please try again.'
+        }
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Verification code sent to ${email}.`
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const verifyForgotPasswordOtp = async (req, res, next) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const otp = String(req.body?.otp || '').trim();
+
+    if (!email || !otp) {
+      return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Email and OTP are required.' } });
+    }
+
+    const entry = forgotPasswordOtpStore.get(email);
+    if (!entry || Date.now() > entry.expiresAt) {
+      forgotPasswordOtpStore.delete(email);
+      return res.status(400).json({
+        success: false,
+        error: { code: 'OTP_EXPIRED', message: 'Verification code expired or not requested. Please request a new code.' }
+      });
+    }
+
+    if (entry.attempts >= MAX_OTP_ATTEMPTS) {
+      forgotPasswordOtpStore.delete(email);
+      return res.status(429).json({
+        success: false,
+        error: { code: 'TOO_MANY_ATTEMPTS', message: 'Too many invalid attempts. Please request a new verification code.' }
+      });
+    }
+
+    if (entry.otp !== otp) {
+      entry.attempts += 1;
+      return res.status(400).json({
+        success: false,
+        error: { code: 'INVALID_OTP', message: 'Invalid verification code. Please check and try again.' }
+      });
+    }
+
+    entry.verified = true;
+    return res.status(200).json({ success: true, message: 'OTP verified successfully.' });
+  } catch (err) {
+    next(err);
+  }
+};
+
+const resetForgottenPassword = async (req, res, next) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const { newPassword } = req.body;
+    if (!email || !newPassword) {
+      return res.status(400).json({ success: false, error: { message: 'Email and new password are required.' } });
+    }
+
+    if (String(newPassword).length < 6) {
+      return res.status(400).json({ success: false, error: { message: 'Password must be at least 6 characters.' } });
+    }
+
+    const entry = forgotPasswordOtpStore.get(email);
+    if (!entry || !entry.verified || Date.now() > entry.expiresAt) {
+      return res.status(403).json({
+        success: false,
+        error: { code: 'OTP_NOT_VERIFIED', message: 'Please verify your email OTP before resetting your password.' }
+      });
+    }
+
+    const user = await prisma.user.findUnique({ where: { email } });
+    if (!user) {
+      return res.status(404).json({ success: false, error: { code: 'USER_NOT_FOUND', message: 'User not found with this email.' } });
     }
 
     const newPasswordHash = await bcrypt.hash(newPassword, 10);
@@ -610,6 +731,8 @@ const resetForgottenPassword = async (req, res, next) => {
       where: { id: user.id },
       data: { passwordHash: newPasswordHash }
     });
+
+    forgotPasswordOtpStore.delete(email);
 
     try {
       await prisma.auditLog.create({
@@ -630,4 +753,13 @@ const resetForgottenPassword = async (req, res, next) => {
   }
 };
 
-module.exports = { login, register, getMe, changePassword, getMyPermissions, resetForgottenPassword };
+module.exports = {
+  login,
+  register,
+  getMe,
+  changePassword,
+  getMyPermissions,
+  sendForgotPasswordOtp,
+  verifyForgotPasswordOtp,
+  resetForgottenPassword
+};
