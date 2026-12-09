@@ -617,7 +617,7 @@ const validateInvitation = async (req, res, next) => {
       include: { organization: true }
     });
 
-    if (!user || user.status !== 'Pending') {
+    if (!user || (user.status !== 'Pending' && user.role !== 'CANDIDATE')) {
       return res.status(400).json({ success: false, error: { code: 'INVALID_TOKEN', message: 'Invitation is no longer valid.' } });
     }
 

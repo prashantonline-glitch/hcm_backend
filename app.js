@@ -137,7 +137,6 @@ googleDriveRouter.get('/status', require('./src/controllers/backupController').g
 googleDriveRouter.get('/connect', require('./src/controllers/backupController').getGoogleDriveAuthUrl);
 googleDriveRouter.post('/disconnect', require('./src/controllers/backupController').disconnectGoogleDrive);
 app.use('/api/admin/google-drive', protect, tenantGuard, googleDriveRouter);
-app.use('/api', approvalWorkflowRoutes); // Workflow Configuration & Actions
 app.use('/api/copilot', copilotRoutes);
 app.use('/api/ai', copilotRoutes);
 app.use('/api/upload', uploadRoutes);        // Cloud file uploads (Cloudinary/ImageKit)
@@ -155,6 +154,7 @@ attendanceQuickRouter.post('/check-out', checkPermission('attendance', 'create')
 attendanceQuickRouter.post('/clock-in', checkPermission('attendance', 'create'), subscriptionGuard('attendance_leave'), clockIn);
 attendanceQuickRouter.post('/clock-out', checkPermission('attendance', 'create'), subscriptionGuard('attendance_leave'), clockOut);
 app.use('/api/attendance', attendanceQuickRouter);
+app.use('/api', approvalWorkflowRoutes); // Workflow Configuration & Actions (keep after specific /api/* routers)
 
 // ---- GLOBAL ERROR HANDLER (hamesha last mein) ----
 app.use(errorHandler);

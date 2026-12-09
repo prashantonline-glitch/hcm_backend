@@ -1195,6 +1195,42 @@ const createTicket = async (req, res, next) => {
       include: { messages: true },
     });
 
+    // Notify only this organization's HR users in the notification bell
+    try {
+      const { createNotification } = require('../utils/notificationHelper');
+      const sender = await prisma.user.findUnique({
+        where: { id: req.user.userId },
+        select: { organizationId: true, email: true, employeeProfile: { select: { fullName: true } } }
+      });
+      const orgId = req.user.organizationId || sender?.organizationId;
+      if (orgId) {
+        let hrUsers = await prisma.user.findMany({
+          where: { organizationId: orgId, role: 'HR', isActive: true },
+          select: { id: true }
+        });
+        if (hrUsers.length === 0) {
+          hrUsers = await prisma.user.findMany({
+            where: { organizationId: orgId, role: 'ADMIN', isActive: true },
+            select: { id: true }
+          });
+        }
+        const senderName = sender?.employeeProfile?.fullName || sender?.email || 'An employee';
+        const notifType = ['High', 'Urgent'].includes(parsed.data.priority) ? 'WARNING' : 'INFO';
+        for (const hr of hrUsers) {
+          if (hr.id === req.user.userId) continue;
+          await createNotification({
+            userId: hr.id,
+            title: 'New Helpdesk Support Ticket',
+            message: `${senderName} raised a ${parsed.data.priority} ticket: "${parsed.data.subject}" (${parsed.data.category}).`,
+            type: notifType,
+            link: '/hr/messages'
+          });
+        }
+      }
+    } catch (notifErr) {
+      console.error('Failed to send Helpdesk ticket bell notification:', notifErr);
+    }
+
     return res.status(201).json({ success: true, data: ticket, message: 'Support ticket created.' });
   } catch (err) { next(err); }
 };
@@ -1229,11 +1265,37 @@ const replyTicket = async (req, res, next) => {
           select: {
             email: true,
             role: true,
+            organizationId: true,
             employeeProfile: { select: { fullName: true } }
           }
-        }
+        },
+        ticket: { select: { subject: true } }
       }
     });
+
+    try {
+      const { createNotification } = require('../utils/notificationHelper');
+      const orgId = req.user.organizationId || msg.sender?.organizationId;
+      if (orgId) {
+        const hrUsers = await prisma.user.findMany({
+          where: { organizationId: orgId, role: 'HR', isActive: true },
+          select: { id: true }
+        });
+        const senderName = msg.sender?.employeeProfile?.fullName || msg.sender?.email || 'An employee';
+        for (const hr of hrUsers) {
+          if (hr.id === req.user.userId) continue;
+          await createNotification({
+            userId: hr.id,
+            title: 'Helpdesk Ticket Reply',
+            message: `${senderName} replied on ticket "${msg.ticket?.subject || 'Support Ticket'}".`,
+            type: 'INFO',
+            link: '/hr/messages'
+          });
+        }
+      }
+    } catch (notifErr) {
+      console.error('Failed to send Helpdesk reply bell notification:', notifErr);
+    }
 
     return res.status(201).json({ success: true, data: msg, message: 'Reply posted' });
   } catch (err) { next(err); }

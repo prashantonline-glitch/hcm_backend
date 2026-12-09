@@ -30,6 +30,8 @@ const {
   cancelCandidateInterview,
   getCandidateChecklist,
   updateCandidateChecklist,
+  getPreOnboarding,
+  savePreOnboarding,
 } = require('../controllers/candidateController');
 
 const { aiBuildResume } = require('../controllers/aiController');
@@ -59,6 +61,10 @@ router.put('/checklist', checkPermission('interview_schedule', 'edit'), updateCa
 // Offer response
 router.get('/offers', checkPermission('offers', 'view'), getMyOffers);
 router.patch('/offers/:id/respond', checkPermission('offers', 'approve'), respondToOffer);
+
+// Pre-Onboarding & Compliance (Documents, I-9, W-4, Direct Deposit, BGV)
+router.get('/pre-onboarding', getPreOnboarding);
+router.post('/pre-onboarding', savePreOnboarding);
 
 // AI Resume Builder & Scoring
 router.post('/ai/resume-builder', aiBuildResume);

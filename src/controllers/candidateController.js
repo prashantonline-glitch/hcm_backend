@@ -1523,6 +1523,176 @@ const updateCandidateChecklist = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
+// ============================================================
+// PRE-ONBOARDING & COMPLIANCE (I-9, W-4, DIRECT DEPOSIT, BGV)
+// ============================================================
+
+const resolveCandidateOnboarding = async (userId) => {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    include: {
+      candidateProfile: {
+        include: {
+          applications: {
+            include: { jobPost: true, onboarding: true },
+            orderBy: { submittedAt: 'desc' }
+          }
+        }
+      }
+    }
+  });
+  if (!user) return { user: null, onboarding: null };
+
+  const appWithOnboarding = user.candidateProfile?.applications?.find(a => a.onboarding);
+  if (appWithOnboarding?.onboarding) {
+    return { user, onboarding: appWithOnboarding.onboarding };
+  }
+
+  const byEmail = await prisma.onboarding.findFirst({
+    where: { email: user.email },
+    orderBy: { createdAt: 'desc' }
+  });
+  return { user, onboarding: byEmail };
+};
+
+// GET /api/candidate/pre-onboarding
+const getPreOnboarding = async (req, res, next) => {
+  try {
+    const { user, onboarding } = await resolveCandidateOnboarding(req.user.userId);
+    if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
+
+    let compliance = {
+      documents: { govIdUrl: '', educationUrl: '', voidedCheckUrl: '' },
+      i9Form: { legalName: user.candidateProfile?.fullName || '', address: user.candidateProfile?.address || '', workAuthStatus: 'US Citizen', documentNumber: '', signature: '', signedAt: '' },
+      w4Form: { filingStatus: 'Single or Married filing separately', dependentsAmount: '0', extraWithholding: '0', signature: '', signedAt: '' },
+      directDeposit: { bankName: '', accountHolderName: user.candidateProfile?.fullName || '', routingNumber: '', accountNumber: '', accountType: 'Checking' },
+      policyAcknowledgments: { codeOfConduct: false, privacyPolicy: false, handbook: false },
+      backgroundCheck: { consentSigned: false, dob: '', ssnLast4: '', criminalCheck: true, employmentCheck: true, educationCheck: true, drugScreening: false, referenceName: '', referenceContact: '', referenceRelation: '' }
+    };
+
+    if (onboarding?.preOnboardingData) {
+      try {
+        const parsed = JSON.parse(onboarding.preOnboardingData);
+        compliance = {
+          ...compliance,
+          ...parsed,
+          documents: { ...compliance.documents, ...(parsed.documents || {}) },
+          i9Form: { ...compliance.i9Form, ...(parsed.i9Form || {}) },
+          w4Form: { ...compliance.w4Form, ...(parsed.w4Form || {}) },
+          directDeposit: { ...compliance.directDeposit, ...(parsed.directDeposit || {}) },
+          policyAcknowledgments: { ...compliance.policyAcknowledgments, ...(parsed.policyAcknowledgments || {}) },
+          backgroundCheck: { ...compliance.backgroundCheck, ...(parsed.backgroundCheck || {}) },
+        };
+      } catch {}
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        onboarding: onboarding ? {
+          id: onboarding.id,
+          name: onboarding.name,
+          role: onboarding.role,
+          joiningDate: onboarding.joiningDate,
+          progress: onboarding.progress,
+          status: onboarding.status,
+          backgroundCheckStatus: onboarding.backgroundCheckStatus || 'Not Started'
+        } : null,
+        compliance
+      }
+    });
+  } catch (err) { next(err); }
+};
+
+// POST /api/candidate/pre-onboarding
+const savePreOnboarding = async (req, res, next) => {
+  try {
+    const { documents, i9Form, w4Form, directDeposit, policyAcknowledgments, backgroundCheck } = req.body;
+    let { user, onboarding } = await resolveCandidateOnboarding(req.user.userId);
+    if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
+
+    if (!onboarding) {
+      const latestApp = user.candidateProfile?.applications?.[0] || null;
+      onboarding = await prisma.onboarding.create({
+        data: {
+          applicationId: latestApp?.id || null,
+          name: user.candidateProfile?.fullName || user.email.split('@')[0],
+          email: user.email,
+          phone: user.candidateProfile?.phone || null,
+          role: latestApp?.jobPost?.title || user.candidateProfile?.role || 'New Hire',
+          department: latestApp?.jobPost?.department || 'General',
+          progress: 0,
+          status: 'In Progress'
+        }
+      });
+    }
+
+    let existing = {};
+    try {
+      existing = onboarding.preOnboardingData ? JSON.parse(onboarding.preOnboardingData) : {};
+    } catch { existing = {}; }
+
+    const merged = {
+      ...existing,
+      ...(documents !== undefined ? { documents } : {}),
+      ...(i9Form !== undefined ? { i9Form } : {}),
+      ...(w4Form !== undefined ? { w4Form } : {}),
+      ...(directDeposit !== undefined ? { directDeposit } : {}),
+      ...(policyAcknowledgments !== undefined ? { policyAcknowledgments } : {}),
+      ...(backgroundCheck !== undefined ? { backgroundCheck } : {}),
+      submittedAt: new Date().toISOString()
+    };
+
+    // Compute completion progress
+    let completedSections = 0;
+    if (merged.documents?.govIdUrl || merged.documents?.educationUrl) completedSections += 1;
+    if (merged.i9Form?.signature && merged.w4Form?.signature) completedSections += 1;
+    if (merged.directDeposit?.accountNumber && merged.policyAcknowledgments?.codeOfConduct) completedSections += 1;
+    if (merged.backgroundCheck?.consentSigned) completedSections += 1;
+    const newProgress = Math.max(onboarding.progress || 0, Math.min(90, completedSections * 22 + 10));
+
+    const nextBgvStatus = merged.backgroundCheck?.consentSigned && (!onboarding.backgroundCheckStatus || onboarding.backgroundCheckStatus === 'Not Started')
+      ? 'Submitted'
+      : onboarding.backgroundCheckStatus;
+
+    const updated = await prisma.onboarding.update({
+      where: { id: onboarding.id },
+      data: {
+        preOnboardingData: JSON.stringify(merged),
+        progress: newProgress,
+        status: 'In Progress',
+        ...(nextBgvStatus ? { backgroundCheckStatus: nextBgvStatus } : {})
+      }
+    });
+
+    // Notify this organization's HR users
+    try {
+      if (user.organizationId) {
+        const { createNotification } = require('../utils/notificationHelper');
+        const hrUsers = await prisma.user.findMany({
+          where: { organizationId: user.organizationId, role: 'HR', isActive: true },
+          select: { id: true }
+        });
+        for (const hr of hrUsers) {
+          await createNotification({
+            userId: hr.id,
+            title: 'Pre-Onboarding Compliance Updated',
+            message: `${updated.name} submitted pre-onboarding documents / compliance forms (${updated.progress}% complete).`,
+            type: 'INFO',
+            link: '/hr/onboarding'
+          });
+        }
+      }
+    } catch {}
+
+    return res.status(200).json({
+      success: true,
+      data: { onboarding: updated, compliance: merged },
+      message: 'Pre-onboarding & compliance details saved successfully.'
+    });
+  } catch (err) { next(err); }
+};
+
 module.exports = {
   getAvailableJobs,
   applyToJob,
@@ -1546,4 +1716,6 @@ module.exports = {
   cancelCandidateInterview,
   getCandidateChecklist,
   updateCandidateChecklist,
+  getPreOnboarding,
+  savePreOnboarding,
 };

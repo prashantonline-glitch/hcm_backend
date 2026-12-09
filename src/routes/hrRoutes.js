@@ -18,6 +18,7 @@ const {
   getAllTickets, createTicket, replyTicket, updateTicketStatus,
   getOffers, createOffer, updateOffer, deleteOffer,
   getOnboardingTasks, createOnboardingTask, updateOnboardingTask, deleteOnboardingTask,
+  updateOnboardingCompliance,
   remindManager, sendWelcomeEmailAll,
   promoteCandidate,
   confirmEmployeeProbation, extendEmployeeProbation,
@@ -110,6 +111,7 @@ router.patch('/tickets/:id/status', checkPermission('dashboard', 'edit'), subscr
 router.get('/onboarding', checkPermission('onboarding', 'view'), getOnboardingTasks);
 router.post('/onboarding', checkPermission('onboarding', 'create'), createOnboardingTask);
 router.put('/onboarding/:id', checkPermission('onboarding', 'edit'), updateOnboardingTask);
+router.patch('/onboarding/:id/compliance', checkPermission('onboarding', 'edit'), updateOnboardingCompliance);
 router.delete('/onboarding/:id', checkPermission('onboarding', 'delete'), deleteOnboardingTask);
 router.post('/onboarding/:id/remind-manager', checkPermission('onboarding', 'edit'), remindManager);
 router.post('/onboarding/send-welcome', checkPermission('onboarding', 'create'), sendWelcomeEmailAll);

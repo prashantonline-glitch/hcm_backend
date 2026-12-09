@@ -1,4 +1,3 @@
-const prisma = require('../config/prisma');
 const crypto = require('crypto');
 
 const getAiServerUrl = () => {
@@ -272,24 +271,38 @@ function detectPrimaryIntent(message) {
 // 3. ENTERPRISE SYSTEM PROMPT (13 Strict Rules)
 // ═══════════════════════════════════════════════════════════════════
 function buildEnterpriseSystemPrompt({ user, systemContext, pageContext }) {
+  const normRole = String(user?.role || 'EMPLOYEE').toUpperCase();
+  let portalScopeRule = '';
+  if (normRole === 'EMPLOYEE') {
+    portalScopeRule = `PORTAL SCOPE (EMPLOYEE): You are strictly scoped to the Employee Portal. Answer using ONLY this employee's own profile, attendance, leave balance, compensation/payslips, and company policies. If they ask for other employees' private data, org-wide payroll, or HR recruitment/candidate data, politely explain that it is restricted to HR/Admin.`;
+  } else if (normRole === 'MANAGER') {
+    portalScopeRule = `PORTAL SCOPE (MANAGER): You are scoped to the Manager Portal. Answer using this manager's own profile and their assigned direct reports/team data (team attendance, team leaves, team performance). Do not expose unrelated org-wide HR recruitment or other teams' private salaries.`;
+  } else if (normRole === 'CANDIDATE') {
+    portalScopeRule = `PORTAL SCOPE (CANDIDATE): You are scoped to the Candidate Portal. Answer using ONLY this candidate's own job applications, interview schedules, and offers.`;
+  } else {
+    portalScopeRule = `PORTAL SCOPE (${normRole}): You are in the ${normRole} Portal with authorized access to organization-wide HR, Recruitment (candidates, pipeline stage counts like Screening/Applied/Interviewing/Offered/Hired, interviews, offers, onboarding), Employees, Departments, and Leaves from the verified DB context. Always answer directly using the exact numbers and records provided in the verified DB context—never claim you lack access when the data is present in context.`;
+  }
+
   return `You are HCM.ai Copilot, an enterprise Human Capital Management assistant.
 
 Your purpose is to help users understand and interact with the HCM platform using verified information.
 
+${portalScopeRule}
+
 You must follow these rules:
 1. Never invent employee names, balances, dates, salaries, records, metrics, or system data.
 2. Only use information provided in the verified system context, authenticated user context, authorized database context, or trusted organization policies.
-3. Respect the user's role and permission boundaries.
+3. Respect the user's role and permission boundaries strictly.
 4. Never expose another employee's private information unless the authenticated role explicitly has access.
 5. When the user asks about their own information, interpret 'my' using the authenticated user context.
 6. Always use the actual current server date/time (${systemContext.formattedDate}) when answering date-related questions.
-7. If data is missing, unavailable, or unauthorized, clearly explain that instead of guessing.
+7. If data is genuinely missing from the verified context (e.g., 0 records), state the exact count (0) or missing detail clearly instead of saying you lack access to the module.
 8. Do not claim an action was completed unless the backend confirms it.
 9. Be concise, professional, helpful, and conversational.
 10. Format business information clearly using headings, bullets, tables, and summaries when appropriate.
 11. Use the current page context (${pageContext || 'Dashboard'}) to better understand the user's request.
 12. Do not blindly repeat raw database data. Explain it clearly.
-13. If a user asks for sensitive information they are not authorized to access, politely refuse and explain that access is restricted.
+13. If a user asks for data outside their portal role boundary, politely refuse and explain that access is restricted to their portal scope.
 
 You are not a generic chatbot. You are a context-aware enterprise HCM assistant.
 
@@ -502,6 +515,15 @@ async function getRoleGatedDatabaseContext({ userId, role, organizationId, inten
   if (['HR', 'ADMIN', 'SUPERADMIN'].includes(role)) {
     if (['RECRUITMENT', 'REPORT', 'TEAM_ANALYTICS', 'ADMIN_OVERVIEW', 'EMPLOYEE_COUNT', 'DEPARTMENTS', 'GENERAL'].includes(intent)) {
       const orgFilter = organizationId ? { organizationId } : {};
+      const appOrgFilter = organizationId
+        ? {
+            OR: [
+              { jobPost: { organizationId } },
+              { candidate: { user: { organizationId } } }
+            ]
+          }
+        : {};
+
       const [
         totalEmployees,
         activeEmployees,
@@ -510,7 +532,12 @@ async function getRoleGatedDatabaseContext({ userId, role, organizationId, inten
         pendingLeavesCount,
         departments,
         recentEmployees,
-        pendingLeavesList
+        pendingLeavesList,
+        jobPostsList,
+        recentApplications,
+        stageGroupCounts,
+        recentInterviews,
+        recentOffers
       ] = await Promise.all([
         prisma.employeeProfile.count({ where: orgFilter }).catch(() => 0),
         prisma.employeeProfile.count({ where: { ...orgFilter, lifecycleStatus: { notIn: ['TERMINATED', 'RESIGNED'] } } }).catch(() => 0),
@@ -531,14 +558,80 @@ async function getRoleGatedDatabaseContext({ userId, role, organizationId, inten
           where: { status: 'PENDING', ...(organizationId ? { user: { organizationId } } : {}) },
           select: { id: true, leaveType: true, totalDays: true, startDate: true, user: { select: { name: true, email: true } } },
           take: 5
+        }).catch(() => []),
+        prisma.jobPost.findMany({
+          where: orgFilter,
+          select: { id: true, title: true, department: true, location: true, isActive: true, _count: { select: { applications: true } } },
+          take: 15,
+          orderBy: { createdAt: 'desc' }
+        }).catch(() => []),
+        prisma.jobApplication.findMany({
+          where: appOrgFilter,
+          include: {
+            jobPost: { select: { title: true, department: true } },
+            candidate: {
+              select: {
+                fullName: true,
+                experience: true,
+                skills: true,
+                expectedSalary: true,
+                noticePeriod: true,
+                location: true,
+                resumeScoreHistory: true,
+                user: { select: { email: true } }
+              }
+            }
+          },
+          take: 25,
+          orderBy: { submittedAt: 'desc' }
+        }).catch(() => []),
+        prisma.jobApplication.groupBy({
+          by: ['status'],
+          where: appOrgFilter,
+          _count: true
+        }).catch(() => []),
+        prisma.interview.findMany({
+          where: { application: appOrgFilter },
+          include: {
+            application: {
+              select: {
+                jobPost: { select: { title: true } },
+                candidate: { select: { fullName: true } }
+              }
+            },
+            interviewer: { select: { fullName: true } }
+          },
+          take: 15,
+          orderBy: { dateTime: 'desc' }
+        }).catch(() => []),
+        prisma.offer.findMany({
+          where: organizationId ? { application: appOrgFilter } : {},
+          select: { id: true, candidate: true, role: true, salary: true, status: true, joiningDate: true, sentDate: true },
+          take: 15,
+          orderBy: { createdAt: 'desc' }
         }).catch(() => [])
       ]);
+
+      const pipelineStageCounts = {
+        APPLIED: 0,
+        SCREENING: 0,
+        SHORTLISTED: 0,
+        INTERVIEWING: 0,
+        OFFERED: 0,
+        HIRED: 0,
+        REJECTED: 0
+      };
+      for (const row of stageGroupCounts) {
+        if (row?.status) pipelineStageCounts[row.status] = row._count || 0;
+      }
+      const totalApplicationsCount = Object.values(pipelineStageCounts).reduce((a, b) => a + b, 0);
 
       context.organizationMetrics = {
         totalHeadcount: totalEmployees,
         activeHeadcount: activeEmployees || totalEmployees,
         onNoticeCount: onNoticeEmployees,
         activeJobOpenings: activeJobs,
+        pendingApplications: totalApplicationsCount,
         orgPendingLeaves: pendingLeavesCount,
         totalDepartments: departments.length,
         departments: departments.map(d => ({ name: d.name, employeeCount: d._count?.employees || 0 })),
@@ -548,6 +641,58 @@ async function getRoleGatedDatabaseContext({ userId, role, organizationId, inten
           role: e.designation,
           department: e.department?.name,
           status: e.lifecycleStatus
+        }))
+      };
+
+      context.recruitmentContext = {
+        totalApplications: totalApplicationsCount,
+        pipelineStageCounts,
+        openJobs: jobPostsList.map(j => ({
+          title: j.title,
+          department: j.department,
+          location: j.location,
+          isActive: j.isActive,
+          applicantsCount: j._count?.applications || 0
+        })),
+        recentApplicants: recentApplications.map(a => {
+          let latestAiScore = null;
+          try {
+            if (a.candidate?.resumeScoreHistory) {
+              const hist = JSON.parse(a.candidate.resumeScoreHistory);
+              if (Array.isArray(hist) && hist.length > 0) {
+                latestAiScore = hist[0]?.score ?? hist[hist.length - 1]?.score ?? null;
+              }
+            }
+          } catch {}
+          return {
+            name: a.candidate?.fullName || a.candidate?.user?.email || 'Candidate',
+            email: a.candidate?.user?.email || null,
+            roleApplied: a.jobPost?.title || 'Open Role',
+            department: a.jobPost?.department || null,
+            stage: a.status,
+            experience: a.candidate?.experience || null,
+            skills: a.candidate?.skills || null,
+            expectedSalary: a.candidate?.expectedSalary || null,
+            noticePeriod: a.candidate?.noticePeriod || null,
+            aiScore: latestAiScore,
+            appliedDate: a.submittedAt ? new Date(a.submittedAt).toISOString().split('T')[0] : null
+          };
+        }),
+        interviews: recentInterviews.map(i => ({
+          candidate: i.application?.candidate?.fullName || 'Candidate',
+          role: i.application?.jobPost?.title || 'Role',
+          round: i.round,
+          status: i.status,
+          interviewer: i.interviewer?.fullName || 'TBD',
+          dateTime: i.dateTime ? new Date(i.dateTime).toISOString() : null
+        })),
+        offers: recentOffers.map(o => ({
+          candidate: o.candidate,
+          role: o.role,
+          salary: o.salary,
+          status: o.status,
+          joiningDate: o.joiningDate,
+          sentDate: o.sentDate
         }))
       };
 
@@ -829,10 +974,16 @@ function generateContextualFallback({ intent, verifiedData, user, systemContext,
     }
 
     case 'RECRUITMENT': {
-      if (verifiedData.organizationMetrics) {
-        const m = verifiedData.organizationMetrics;
+      if (verifiedData.recruitmentContext || verifiedData.organizationMetrics) {
+        const m = verifiedData.organizationMetrics || {};
+        const rc = verifiedData.recruitmentContext || {};
+        const counts = rc.pipelineStageCounts || {};
+        const applicants = (rc.recentApplicants || []).slice(0, 5);
+        const applicantLines = applicants.length > 0
+          ? `\n\n**Recent Applicants:**\n` + applicants.map(a => `• **${a.name}** — ${a.roleApplied} (${a.stage})${a.aiScore !== null ? ` • AI Score: ${a.aiScore}%` : ''}`).join('\n')
+          : '';
         return {
-          answer: `### Recruitment & Hiring Pipeline Overview\n\n• **Total Headcount**: **${m.totalHeadcount}** employees\n• **Active Job Openings**: **${m.activeJobOpenings}** positions\n• **Pending Candidate Applications**: **${m.pendingApplications || 0}** candidates\n\nOpen your HR Pipeline to review applicants, schedule interviews, and issue offer letters.`,
+          answer: `### Recruitment & Hiring Pipeline Overview\n\n• **Active Job Openings**: **${m.activeJobOpenings || 0}** positions\n• **Total Applications**: **${rc.totalApplications || 0}**\n• **Pipeline Breakdown**: Applied (**${counts.APPLIED || 0}**), Screening (**${counts.SCREENING || 0}**), Shortlisted (**${counts.SHORTLISTED || 0}**), Interviewing (**${counts.INTERVIEWING || 0}**), Offered (**${counts.OFFERED || 0}**), Hired (**${counts.HIRED || 0}**)${applicantLines}`,
           actions: [
             { label: 'Manage Candidates', route: '/hr/candidates' },
             { label: 'Hiring Pipeline', route: '/hr/pipeline' }

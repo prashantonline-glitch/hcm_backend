@@ -176,21 +176,25 @@ const generateOfferLetterPdfBuffer = (offer, orgName = 'HCM Cloud') => {
  */
 const dispatchOfferEmail = async (offer, resolvedAppId, orgId = null) => {
   try {
+    let candidateUserId = null;
     let candidateEmail = null;
     let candidateName = offer.candidate || 'Candidate';
     let orgName = 'HCM Cloud';
+    let resolvedOrgId = orgId;
 
     if (resolvedAppId) {
       const app = await prisma.jobApplication.findUnique({
         where: { id: resolvedAppId },
         include: {
-          candidate: { include: { user: { select: { email: true } } } },
-          jobPost: { include: { organization: { select: { name: true } } } },
+          candidate: { include: { user: { select: { id: true, email: true, organizationId: true } } } },
+          jobPost: { include: { organization: { select: { id: true, name: true } } } },
         },
       });
+      candidateUserId = app?.candidate?.user?.id || null;
       candidateEmail = app?.candidate?.user?.email || null;
       candidateName = app?.candidate?.fullName || candidateName;
       orgName = app?.jobPost?.organization?.name || orgName;
+      resolvedOrgId = resolvedOrgId || app?.jobPost?.organization?.id || app?.candidate?.user?.organizationId || null;
     }
 
     if (!candidateEmail && offer.candidate) {
@@ -201,14 +205,16 @@ const dispatchOfferEmail = async (offer, resolvedAppId, orgId = null) => {
             { user: { email: { contains: offer.candidate } } },
           ],
         },
-        include: { user: { select: { email: true } } },
+        include: { user: { select: { id: true, email: true, organizationId: true } } },
       });
+      candidateUserId = cand?.user?.id || candidateUserId;
       candidateEmail = cand?.user?.email || (offer.candidate.includes('@') ? offer.candidate : null);
       candidateName = cand?.fullName || candidateName;
+      resolvedOrgId = resolvedOrgId || cand?.user?.organizationId || null;
     }
 
-    if (orgId && orgName === 'HCM Cloud') {
-      const org = await prisma.organization.findUnique({ where: { id: orgId }, select: { name: true } });
+    if (resolvedOrgId && orgName === 'HCM Cloud') {
+      const org = await prisma.organization.findUnique({ where: { id: resolvedOrgId }, select: { name: true } });
       if (org?.name) orgName = org.name;
     }
 
@@ -217,14 +223,28 @@ const dispatchOfferEmail = async (offer, resolvedAppId, orgId = null) => {
       return { success: false, skipped: true };
     }
 
-    const portalUrl = `${getEmailClientUrl()}/candidate/offers`;
+    const clientBase = getEmailClientUrl();
+    const portalUrl = `${clientBase}/candidate/offers`;
+    let setupPasswordUrl = null;
+    if (candidateUserId) {
+      const jwtHelper = require('../utils/jwtHelper');
+      const setupToken = jwtHelper.signToken({
+        userId: candidateUserId,
+        email: candidateEmail,
+        organizationId: resolvedOrgId,
+        organizationName: orgName,
+        purpose: 'invitation'
+      });
+      setupPasswordUrl = `${clientBase}/setup-password?token=${encodeURIComponent(setupToken)}`;
+    }
+
     const pdfBuffer = await generateOfferLetterPdfBuffer(offer, orgName);
     const safeName = String(candidateName).replace(/[^a-zA-Z0-9_-]/g, '_') || 'Candidate';
 
     return await sendEmail({
       to: candidateEmail,
       subject: `Offer Letter: ${offer.role || 'Position'} at ${orgName}`,
-      text: `Dear ${candidateName},\n\nCongratulations! We are pleased to offer you the position of ${offer.role} at ${orgName}.\n\nCompensation: ${offer.salary || 'As discussed'}\nJoining Date: ${offer.joiningDate || 'TBD'}\n\nPlease find your Offer Letter attached and review/accept it on the Candidate Portal: ${portalUrl}\n\nBest regards,\nHR Team`,
+      text: `Dear ${candidateName},\n\nCongratulations! We are pleased to offer you the position of ${offer.role} at ${orgName}.\n\nCompensation: ${offer.salary || 'As discussed'}\nJoining Date: ${offer.joiningDate || 'TBD'}\nLogin Email: ${candidateEmail}\n\n${setupPasswordUrl ? `First-time login? Set your password here: ${setupPasswordUrl}\n\n` : ''}Review & accept your offer on the Candidate Portal: ${portalUrl}\n\nBest regards,\nHR Team`,
       html: `
         <div style="font-family: Arial, sans-serif; color: #1e293b; max-width: 600px; line-height: 1.6;">
           <h2 style="color: #4f46e5;">Congratulations, ${candidateName}!</h2>
@@ -232,10 +252,15 @@ const dispatchOfferEmail = async (offer, resolvedAppId, orgId = null) => {
           <ul>
             <li><strong>Compensation:</strong> ${offer.salary || 'As discussed'}</li>
             <li><strong>Expected Joining Date:</strong> ${offer.joiningDate || 'To be confirmed'}</li>
+            <li><strong>Portal Login Email:</strong> ${candidateEmail}</li>
           </ul>
-          <p>Your official Offer Letter PDF is attached to this email. You can also review and accept your offer directly on the portal:</p>
-          <p><a href="${portalUrl}" style="display:inline-block;padding:10px 18px;background:#4f46e5;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;">Review &amp; Accept Offer</a></p>
-          <p style="font-size:12px;color:#64748b;">Or open: ${portalUrl}</p>
+          <p>Your official Offer Letter PDF is attached to this email.</p>
+          <div style="margin: 22px 0; display: flex; gap: 12px; flex-wrap: wrap;">
+            ${setupPasswordUrl ? `<a href="${setupPasswordUrl}" style="display:inline-block;padding:10px 18px;background:#4f46e5;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;margin-right:10px;">Set Password &amp; Login</a>` : ''}
+            <a href="${portalUrl}" style="display:inline-block;padding:10px 18px;background:${setupPasswordUrl ? '#0f172a' : '#4f46e5'};color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;">Review &amp; Accept Offer</a>
+          </div>
+          ${setupPasswordUrl ? `<p style="font-size:12px;color:#64748b;">Set password link: ${setupPasswordUrl}</p>` : ''}
+          <p style="font-size:12px;color:#64748b;">Candidate Portal: ${portalUrl}</p>
         </div>
       `,
       attachments: [{ filename: `Offer_Letter_${safeName}.pdf`, content: pdfBuffer }],
@@ -307,31 +332,56 @@ const dispatchInterviewEmails = async (interview, { fallbackCandidate = '', fall
   }
 };
 
-const buildOnboardingPacketEmail = ({ name, role, department, joiningDate, orgName = 'HCM Cloud' }) => {
+const buildOnboardingPacketEmail = ({ name, role, department, joiningDate, orgName = 'HCM Cloud', setupPasswordUrl = null }) => {
   const clientUrl = getEmailClientUrl();
   const portalUrl = `${clientUrl}/login`;
-  const docsUrl = `${clientUrl}/employee/documents`;
+  const preOnboardingUrl = `${clientUrl}/candidate/onboarding`;
   return {
-    subject: `Welcome & Onboarding Packet: ${role || 'New Hire'} at ${orgName}`,
-    text: `Hi ${name},\n\nWelcome to ${orgName} as ${role || 'a team member'}! Your onboarding packet is ready.\n\nPlease log in (${portalUrl}) and complete your KYC & pre-joining forms (${docsUrl}):\n1. Identity & Address Proof (ID / Passport / PAN)\n2. Educational & Prior Employment Documents\n3. Bank Account & Tax Details\n\nExpected Joining Date: ${joiningDate || 'TBD'}\nDepartment: ${department || 'General'}\n\nBest regards,\nHR Team`,
+    subject: `Welcome & Pre-Onboarding Packet: ${role || 'New Hire'} at ${orgName}`,
+    text: `Hi ${name},\n\nWelcome to ${orgName} as ${role || 'a team member'}! Your pre-onboarding & compliance packet is ready.\n\n${setupPasswordUrl ? `Step 1 — Set your portal password: ${setupPasswordUrl}\n\n` : ''}Step 2 — Log in (${portalUrl}) and complete your Pre-Onboarding & Compliance forms (${preOnboardingUrl}):\n1. Upload KYC Documents (Government ID, Educational Certificates, Voided Check)\n2. Complete Form I-9 (Section 1) & Form W-4\n3. Submit Direct Deposit & Policy Acknowledgments\n4. Complete Background & Reference Check Consent\n\nExpected Joining Date: ${joiningDate || 'TBD'}\nDepartment: ${department || 'General'}\n\nBest regards,\nHR Team`,
     html: `
       <div style="font-family: Arial, sans-serif; color: #1e293b; max-width: 600px; line-height: 1.6;">
         <h2 style="color: #4f46e5;">Welcome to ${orgName}, ${name}!</h2>
         <p>We are excited to have you join us as <strong>${role || 'Team Member'}</strong>${department ? ` in <strong>${department}</strong>` : ''}.</p>
         <p><strong>Expected Joining Date:</strong> ${joiningDate || 'To be confirmed'}</p>
-        <p>Your <strong>Onboarding Packet</strong> is ready. Please log in to submit your KYC &amp; pre-joining documents:</p>
+        <p>Your <strong>Pre-Onboarding &amp; Compliance Packet</strong> is ready. Please complete these steps before Day 1:</p>
         <ul>
-          <li>Government ID &amp; Address Verification</li>
-          <li>Educational Certificates &amp; Experience Letters</li>
-          <li>Bank Account &amp; Payroll Details</li>
+          <li>Upload KYC Documents (Government ID, Educational Proof, Voided Check)</li>
+          <li>Fill <strong>Form I-9 (Section 1)</strong> &amp; <strong>Form W-4</strong></li>
+          <li>Submit <strong>Direct Deposit</strong> &amp; Policy Acknowledgments</li>
+          <li>Complete <strong>Background &amp; Reference Check</strong> Consent</li>
         </ul>
-        <p>
-          <a href="${portalUrl}" style="display:inline-block;padding:10px 18px;background:#4f46e5;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;">Open Onboarding Portal</a>
-        </p>
-        <p style="font-size:12px;color:#64748b;">Documents link: ${docsUrl}</p>
+        <div style="margin: 22px 0;">
+          ${setupPasswordUrl ? `<a href="${setupPasswordUrl}" style="display:inline-block;padding:10px 18px;background:#4f46e5;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;margin-right:10px;">Set Password &amp; Open Portal</a>` : ''}
+          <a href="${preOnboardingUrl}" style="display:inline-block;padding:10px 18px;background:${setupPasswordUrl ? '#0f172a' : '#4f46e5'};color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;">Open Pre-Onboarding</a>
+        </div>
+        ${setupPasswordUrl ? `<p style="font-size:12px;color:#64748b;">Set Password link: ${setupPasswordUrl}</p>` : ''}
+        <p style="font-size:12px;color:#64748b;">Pre-Onboarding link: ${preOnboardingUrl}</p>
       </div>
     `,
   };
+};
+
+const resolveOnboardingSetupUrl = async (email, orgId, orgName) => {
+  if (!isDeliverableEmail(email)) return null;
+  try {
+    const user = await prisma.user.findUnique({
+      where: { email: String(email).trim().toLowerCase() },
+      select: { id: true, email: true, organizationId: true }
+    });
+    if (!user) return null;
+    const jwtHelper = require('../utils/jwtHelper');
+    const token = jwtHelper.signToken({
+      userId: user.id,
+      email: user.email,
+      organizationId: orgId || user.organizationId,
+      organizationName: orgName || 'HCM Cloud',
+      purpose: 'invitation'
+    });
+    return `${getEmailClientUrl()}/setup-password?token=${encodeURIComponent(token)}`;
+  } catch {
+    return null;
+  }
 };
 
 // ─────────────────────────────────────────
@@ -1087,7 +1137,13 @@ const onboardEmployee = async (req, res, next) => {
     if (existing) return res.status(409).json({ success: false, error: { code: 'EMAIL_TAKEN', message: 'Email already in use.' } });
 
     // Check duplicate employeeId
-    const existingEmpId = await prisma.employeeProfile.findUnique({ where: { employeeId } });
+    const orgId = req.user?.organizationId || req.tenant?.id;
+    const existingEmpId = await prisma.employeeProfile.findFirst({
+      where: {
+        employeeId,
+        ...(orgId ? { organizationId: orgId } : {})
+      }
+    });
     if (existingEmpId) return res.status(409).json({ success: false, error: { code: 'EMPID_TAKEN', message: 'Employee ID already in use.' } });
 
     const passwordHash = await bcrypt.hash(password, 10);
@@ -1604,8 +1660,22 @@ const replyTicket = async (req, res, next) => {
 
     const msg = await prisma.ticketMessage.create({
       data: { ticketId: req.params.id, senderId: req.user.userId, text: text || '', attachmentUrl: finalAttachmentUrl },
-      include: { sender: { select: { id: true, email: true, role: true, employeeProfile: { select: { fullName: true, avatarUrl: true } } } } }
+      include: {
+        sender: { select: { id: true, email: true, role: true, employeeProfile: { select: { fullName: true, avatarUrl: true } } } },
+        ticket: { select: { userId: true, subject: true } }
+      }
     });
+
+    if (msg.ticket?.userId && msg.ticket.userId !== req.user.userId) {
+      const { createNotification } = require('../utils/notificationHelper');
+      await createNotification({
+        userId: msg.ticket.userId,
+        title: 'HR Replied to Your Ticket',
+        message: `HR replied on "${msg.ticket.subject || 'Support Ticket'}".`,
+        type: 'INFO',
+        link: '/employee/help'
+      }).catch(() => {});
+    }
 
     return res.status(201).json({ success: true, data: msg });
   } catch (err) { next(err); }
@@ -1814,12 +1884,21 @@ const deleteApplication = async (req, res, next) => {
 const getOnboardingTasks = async (req, res, next) => {
   try {
     const orgId = req.user?.organizationId || req.tenant?.id;
-    const whereClause = orgId ? {
-      OR: [
-        { application: { jobPost: { organizationId: orgId } } },
-        { application: { candidate: { user: { organizationId: orgId } } } }
-      ]
-    } : {};
+    let whereClause = {};
+    if (orgId) {
+      const orgUsers = await prisma.user.findMany({
+        where: { organizationId: orgId },
+        select: { email: true }
+      });
+      const orgEmails = orgUsers.map((u) => u.email).filter(Boolean);
+      whereClause = {
+        OR: [
+          { application: { jobPost: { organizationId: orgId } } },
+          { application: { candidate: { user: { organizationId: orgId } } } },
+          ...(orgEmails.length > 0 ? [{ AND: [{ applicationId: null }, { email: { in: orgEmails } }] }] : [])
+        ]
+      };
+    }
 
     const tasks = await prisma.onboarding.findMany({
       where: whereClause,
@@ -1851,12 +1930,15 @@ const createOnboardingTask = async (req, res, next) => {
     if (isDeliverableEmail(task.email)) {
       const orgId = req.user?.organizationId || req.tenant?.id || null;
       const org = orgId ? await prisma.organization.findUnique({ where: { id: orgId }, select: { name: true } }).catch(() => null) : null;
+      const orgName = org?.name || 'HCM Cloud';
+      const setupPasswordUrl = await resolveOnboardingSetupUrl(task.email, orgId, orgName);
       const packetEmail = buildOnboardingPacketEmail({
         name: task.name,
         role: task.role,
         department: task.department,
         joiningDate: task.joiningDate,
-        orgName: org?.name || 'HCM Cloud',
+        orgName,
+        setupPasswordUrl,
       });
       await sendEmail({ to: task.email, ...packetEmail }).catch((e) => {
         console.error('[OnboardingEmail] Failed to send initial packet:', e.message);
@@ -1925,6 +2007,39 @@ const remindManager = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
+// PATCH /api/hr/onboarding/:id/compliance
+const updateOnboardingCompliance = async (req, res, next) => {
+  try {
+    const { backgroundCheckStatus, backgroundCheck, complianceNotes } = req.body;
+    const existing = await prisma.onboarding.findUnique({ where: { id: req.params.id } });
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Onboarding record not found.' });
+    }
+
+    let parsed = {};
+    try {
+      parsed = existing.preOnboardingData ? JSON.parse(existing.preOnboardingData) : {};
+    } catch { parsed = {}; }
+
+    if (backgroundCheck) {
+      parsed.backgroundCheck = { ...(parsed.backgroundCheck || {}), ...backgroundCheck, updatedAt: new Date().toISOString() };
+    }
+    if (complianceNotes !== undefined) {
+      parsed.complianceNotes = complianceNotes;
+    }
+
+    const updated = await prisma.onboarding.update({
+      where: { id: existing.id },
+      data: {
+        ...(backgroundCheckStatus ? { backgroundCheckStatus } : {}),
+        preOnboardingData: JSON.stringify(parsed)
+      }
+    });
+
+    return res.status(200).json({ success: true, data: updated, message: 'Compliance & Background check updated.' });
+  } catch (err) { next(err); }
+};
+
 // POST /api/hr/onboarding/send-welcome
 const sendWelcomeEmailAll = async (req, res, next) => {
   try {
@@ -1940,12 +2055,14 @@ const sendWelcomeEmailAll = async (req, res, next) => {
     const failed = [];
     for (const task of tasks) {
       if (isDeliverableEmail(task.email)) {
+        const setupPasswordUrl = await resolveOnboardingSetupUrl(task.email, orgId, orgName);
         const packetEmail = buildOnboardingPacketEmail({
           name: task.name,
           role: task.role,
           department: task.department,
           joiningDate: task.joiningDate,
           orgName,
+          setupPasswordUrl,
         });
         const result = await sendEmail({
           to: task.email,
@@ -1974,7 +2091,13 @@ const promoteCandidate = async (req, res, next) => {
       return res.status(400).json({ success: false, error: { message: 'Employee ID is required.' } });
     }
 
-    const existingEmpId = await prisma.employeeProfile.findUnique({ where: { employeeId } });
+    const orgId = req.user?.organizationId || req.tenant?.id;
+    const existingEmpId = await prisma.employeeProfile.findFirst({
+      where: {
+        employeeId,
+        ...(orgId ? { organizationId: orgId } : {})
+      }
+    });
     if (existingEmpId) {
       return res.status(409).json({ success: false, error: { message: 'Employee ID is already in use.' } });
     }
@@ -2002,6 +2125,7 @@ module.exports = {
   getAllTickets, createTicket, replyTicket, updateTicketStatus,
   getOffers, createOffer, updateOffer, deleteOffer,
   getOnboardingTasks, createOnboardingTask, updateOnboardingTask, deleteOnboardingTask,
+  updateOnboardingCompliance,
   remindManager, sendWelcomeEmailAll,
   promoteCandidate,
   confirmEmployeeProbation, extendEmployeeProbation,

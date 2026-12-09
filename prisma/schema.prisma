@@ -1087,10 +1087,12 @@ model Onboarding {
   department    String?
   manager       String?
   joiningDate   String?
-  progress      Int             @default(0)
-  status        String          @default("Not Started")
-  avatar        String?         @db.Text
-  createdAt     DateTime        @default(now())
+  progress              Int             @default(0)
+  status                String          @default("Not Started")
+  avatar                String?         @db.Text
+  backgroundCheckStatus String?         @default("Not Started")
+  preOnboardingData     String?         @db.LongText
+  createdAt             DateTime        @default(now())
   updatedAt     DateTime        @updatedAt
 
   @@map("onboarding")
