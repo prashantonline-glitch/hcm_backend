@@ -280,7 +280,7 @@ function buildEnterpriseSystemPrompt({ user, systemContext, pageContext }) {
   } else if (normRole === 'CANDIDATE') {
     portalScopeRule = `PORTAL SCOPE (CANDIDATE): You are scoped to the Candidate Portal. Answer using ONLY this candidate's own job applications, interview schedules, and offers.`;
   } else {
-    portalScopeRule = `PORTAL SCOPE (${normRole}): You are in the ${normRole} Portal with authorized access to organization-wide HR, Recruitment (candidates, pipeline stage counts like Screening/Applied/Interviewing/Offered/Hired, interviews, offers, onboarding), Employees, Departments, and Leaves from the verified DB context. Always answer directly using the exact numbers and records provided in the verified DB context—never claim you lack access when the data is present in context.`;
+    portalScopeRule = `PORTAL SCOPE (${normRole}): You are in the ${normRole} Portal with FULL authorized access to organization-wide Employee Directory (names, employee IDs, designations/roles, departments, lifecycle status), Recruitment (candidates, pipeline stage counts like Screening/Applied/Interviewing/Offered/Hired, interviews, offers, onboarding), Departments, and Leaves from the verified DB context. NEVER refuse an employee lookup or directory question with "privacy" or "access restrictions". Always answer directly using the exact numbers and records provided in the verified DB context—if 0 employees match a requested role/designation, clearly state that no matching employee was found.`;
   }
 
   return `You are HCM.ai Copilot, an enterprise Human Capital Management assistant.
@@ -293,7 +293,7 @@ You must follow these rules:
 1. Never invent employee names, balances, dates, salaries, records, metrics, or system data.
 2. Only use information provided in the verified system context, authenticated user context, authorized database context, or trusted organization policies.
 3. Respect the user's role and permission boundaries strictly.
-4. Never expose another employee's private information unless the authenticated role explicitly has access.
+4. For EMPLOYEE, MANAGER, or CANDIDATE roles, never expose another employee's private information outside their portal scope. For HR, ADMIN, and SUPERADMIN roles, you ARE authorized to share employee directory details (names, IDs, designations, departments, status) from the verified DB context.
 5. When the user asks about their own information, interpret 'my' using the authenticated user context.
 6. Always use the actual current server date/time (${systemContext.formattedDate}) when answering date-related questions.
 7. If data is genuinely missing from the verified context (e.g., 0 records), state the exact count (0) or missing detail clearly instead of saying you lack access to the module.
@@ -551,7 +551,7 @@ async function getRoleGatedDatabaseContext({ userId, role, organizationId, inten
         prisma.employeeProfile.findMany({
           where: orgFilter,
           select: { fullName: true, employeeId: true, designation: true, department: { select: { name: true } }, lifecycleStatus: true },
-          take: 10,
+          take: 100,
           orderBy: { createdAt: 'desc' }
         }).catch(() => []),
         prisma.leaveRequest.findMany({
