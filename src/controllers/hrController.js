@@ -338,7 +338,7 @@ const buildOnboardingPacketEmail = ({ name, role, department, joiningDate, orgNa
   const preOnboardingUrl = `${clientUrl}/candidate/onboarding`;
   return {
     subject: `Welcome & Pre-Onboarding Packet: ${role || 'New Hire'} at ${orgName}`,
-    text: `Hi ${name},\n\nWelcome to ${orgName} as ${role || 'a team member'}! Your pre-onboarding & compliance packet is ready.\n\n${setupPasswordUrl ? `Step 1 — Set your portal password: ${setupPasswordUrl}\n\n` : ''}Step 2 — Log in (${portalUrl}) and complete your Pre-Onboarding & Compliance forms (${preOnboardingUrl}):\n1. Upload KYC Documents (Government ID, Educational Certificates, Voided Check)\n2. Complete Form I-9 (Section 1) & Form W-4\n3. Submit Direct Deposit & Policy Acknowledgments\n4. Complete Background & Reference Check Consent\n\nExpected Joining Date: ${joiningDate || 'TBD'}\nDepartment: ${department || 'General'}\n\nBest regards,\nHR Team`,
+    text: `Hi ${name},\n\nWelcome to ${orgName} as ${role || 'a team member'}! Your pre-onboarding & compliance packet is ready.\n\n${setupPasswordUrl ? `Step 1 — Set your portal password: ${setupPasswordUrl}\n\n` : ''}Step 2 — Log in (${portalUrl}) and complete your Pre-Onboarding & Compliance forms (${preOnboardingUrl}):\n1. Upload Identification Documents (Government ID, Educational Certificates, Voided Check)\n2. Complete Form I-9 (Section 1) & Form W-4\n3. Submit Direct Deposit & Policy Acknowledgments\n4. Complete Background & Reference Check Consent\n\nExpected Joining Date: ${joiningDate || 'TBD'}\nDepartment: ${department || 'General'}\n\nBest regards,\nHR Team`,
     html: `
       <div style="font-family: Arial, sans-serif; color: #1e293b; max-width: 600px; line-height: 1.6;">
         <h2 style="color: #4f46e5;">Welcome to ${orgName}, ${name}!</h2>
@@ -346,7 +346,7 @@ const buildOnboardingPacketEmail = ({ name, role, department, joiningDate, orgNa
         <p><strong>Expected Joining Date:</strong> ${joiningDate || 'To be confirmed'}</p>
         <p>Your <strong>Pre-Onboarding &amp; Compliance Packet</strong> is ready. Please complete these steps before Day 1:</p>
         <ul>
-          <li>Upload KYC Documents (Government ID, Educational Proof, Voided Check)</li>
+          <li>Upload Identification Documents (Government ID, Educational Proof, Voided Check)</li>
           <li>Fill <strong>Form I-9 (Section 1)</strong> &amp; <strong>Form W-4</strong></li>
           <li>Submit <strong>Direct Deposit</strong> &amp; Policy Acknowledgments</li>
           <li>Complete <strong>Background &amp; Reference Check</strong> Consent</li>
@@ -2010,7 +2010,7 @@ const remindManager = async (req, res, next) => {
 // PATCH /api/hr/onboarding/:id/compliance
 const updateOnboardingCompliance = async (req, res, next) => {
   try {
-    const { backgroundCheckStatus, backgroundCheck, complianceNotes } = req.body;
+    const { backgroundCheckStatus, backgroundCheck, complianceNotes, documents, i9Form } = req.body;
     const existing = await prisma.onboarding.findUnique({ where: { id: req.params.id } });
     if (!existing) {
       return res.status(404).json({ success: false, message: 'Onboarding record not found.' });
@@ -2023,6 +2023,12 @@ const updateOnboardingCompliance = async (req, res, next) => {
 
     if (backgroundCheck) {
       parsed.backgroundCheck = { ...(parsed.backgroundCheck || {}), ...backgroundCheck, updatedAt: new Date().toISOString() };
+    }
+    if (documents) {
+      parsed.documents = { ...(parsed.documents || {}), ...documents };
+    }
+    if (i9Form) {
+      parsed.i9Form = { ...(parsed.i9Form || {}), ...i9Form };
     }
     if (complianceNotes !== undefined) {
       parsed.complianceNotes = complianceNotes;
