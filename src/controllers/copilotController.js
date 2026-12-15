@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const prisma = require('../config/prisma');
 
 const getAiServerUrl = () => {
   let url = process.env.AI_SERVER_URL || 'http://localhost:4000';
@@ -280,7 +281,7 @@ function buildEnterpriseSystemPrompt({ user, systemContext, pageContext }) {
   } else if (normRole === 'CANDIDATE') {
     portalScopeRule = `PORTAL SCOPE (CANDIDATE): You are scoped to the Candidate Portal. Answer using ONLY this candidate's own job applications, interview schedules, and offers.`;
   } else {
-    portalScopeRule = `PORTAL SCOPE (${normRole}): You are in the ${normRole} Portal with FULL authorized access to organization-wide Employee Directory (names, employee IDs, designations/roles, departments, lifecycle status), Recruitment (candidates, pipeline stage counts like Screening/Applied/Interviewing/Offered/Hired, interviews, offers, onboarding), Departments, and Leaves from the verified DB context. NEVER refuse an employee lookup or directory question with "privacy" or "access restrictions". Always answer directly using the exact numbers and records provided in the verified DB context—if 0 employees match a requested role/designation, clearly state that no matching employee was found.`;
+    portalScopeRule = `PORTAL SCOPE (${normRole}): You are in the ${normRole} Portal with FULL authorized access to organization-wide Employee Directory (names, employee IDs, roles, departments, skills, lifecycle status), Recruitment (candidates/applicants, roleApplied, skills, pipeline stage counts like Applied/Screening/Shortlisted/Interview/Offered/Hired, interviews, offers, onboarding), Departments, and Leaves from the verified DB context. NEVER refuse an employee or candidate lookup with "privacy" or "access restrictions". When the user asks about a role, skill, or department (including partial/typo matches like "data sctienit" or "data seience" for Data Science / Data Scientist), ALWAYS check ALL sections of the verified DB context—(1) organizationMetrics.recentEmployees (role, department, skills), (2) organizationMetrics.departments, (3) recruitmentContext.recentApplicants (roleApplied, skills, stage such as HIRED/APPLIED/OFFER), (4) recruitmentContext.offers, and (5) recruitmentContext.openJobs—and present a clear, helpful breakdown with exact counts, names, departments, and statuses.`;
   }
 
   return `You are HCM.ai Copilot, an enterprise Human Capital Management assistant.
@@ -316,7 +317,7 @@ CURRENT AUTHENTICATED CONTEXT:
 // ═══════════════════════════════════════════════════════════════════
 // 4. ROLE-AWARE CONTEXT PROVIDER (Queries Real Database Data)
 // ═══════════════════════════════════════════════════════════════════
-async function getRoleGatedDatabaseContext({ userId, role, organizationId, intent }) {
+async function getRoleGatedDatabaseContext({ userId, role, organizationId, intent, message = '' }) {
   const context = {
     verifiedAt: new Date().toISOString(),
     role
@@ -513,7 +514,7 @@ async function getRoleGatedDatabaseContext({ userId, role, organizationId, inten
 
   // 7. HR / ADMIN ROLE: Org-wide Metrics
   if (['HR', 'ADMIN', 'SUPERADMIN'].includes(role)) {
-    if (['RECRUITMENT', 'REPORT', 'TEAM_ANALYTICS', 'ADMIN_OVERVIEW', 'EMPLOYEE_COUNT', 'DEPARTMENTS', 'GENERAL'].includes(intent)) {
+    {
       const orgFilter = organizationId ? { organizationId } : {};
       const appOrgFilter = organizationId
         ? {
@@ -524,14 +525,40 @@ async function getRoleGatedDatabaseContext({ userId, role, organizationId, inten
           }
         : {};
 
+      const todayDate = new Date();
+      const todayStart = new Date(todayDate.getFullYear(), todayDate.getMonth(), todayDate.getDate());
+      const todayEnd = new Date(todayDate.getFullYear(), todayDate.getMonth(), todayDate.getDate(), 23, 59, 59, 999);
+
+      const stopWords = new Set(['the', 'and', 'for', 'are', 'how', 'many', 'who', 'what', 'which', 'where', 'when', 'is', 'there', 'any', 'employee', 'employees', 'employe', 'candidate', 'candidates', 'name', 'named', 'with', 'having', 'have', 'has', 'from', 'tell', 'show', 'list', 'give', 'find', 'search', 'all', 'about', 'currently', 'active', 'inactive', 'notice', 'period', 'leave', 'leaves', 'role', 'department', 'please', 'can', 'you']);
+      const searchTerms = String(message || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9@._\s-]/g, ' ')
+        .split(/\s+/)
+        .filter(w => w.length >= 3 && !stopWords.has(w))
+        .slice(0, 5);
+
+      const inactiveWhere = {
+        ...orgFilter,
+        OR: [
+          { user: { isActive: false } },
+          { user: { status: { in: ['Inactive', 'INACTIVE'] } } },
+          { lifecycleStatus: { in: ['TERMINATED', 'RESIGNED'] } }
+        ]
+      };
+
       const [
         totalEmployees,
         activeEmployees,
-        onNoticeEmployees,
+        inactiveCount,
+        inactiveList,
+        onNoticeList,
         activeJobs,
         pendingLeavesCount,
+        approvedLeavesList,
         departments,
         recentEmployees,
+        matchedEmployees,
+        matchedCandidates,
         pendingLeavesList,
         jobPostsList,
         recentApplications,
@@ -540,29 +567,130 @@ async function getRoleGatedDatabaseContext({ userId, role, organizationId, inten
         recentOffers
       ] = await Promise.all([
         prisma.employeeProfile.count({ where: orgFilter }).catch(() => 0),
-        prisma.employeeProfile.count({ where: { ...orgFilter, lifecycleStatus: { notIn: ['TERMINATED', 'RESIGNED'] } } }).catch(() => 0),
-        prisma.employeeProfile.count({ where: { ...orgFilter, lifecycleStatus: 'ON_NOTICE' } }).catch(() => 0),
+        prisma.employeeProfile.count({ where: { ...orgFilter, user: { isActive: true }, lifecycleStatus: { notIn: ['TERMINATED', 'RESIGNED'] } } }).catch(() => 0),
+        prisma.employeeProfile.count({ where: inactiveWhere }).catch(() => 0),
+        prisma.employeeProfile.findMany({
+          where: inactiveWhere,
+          select: {
+            fullName: true,
+            employeeId: true,
+            lifecycleStatus: true,
+            department: { select: { name: true } },
+            user: { select: { email: true, isActive: true, status: true } }
+          },
+          take: 50
+        }).catch((err) => { console.error('[Copilot] inactive query error:', err.message); return []; }),
+        prisma.employeeProfile.findMany({
+          where: {
+            ...orgFilter,
+            OR: [
+              { lifecycleStatus: 'ON_NOTICE' },
+              { user: { status: { in: ['Notice Period', 'ON_NOTICE', 'On Notice'] } } },
+              { exitLifecycle: { status: { in: ['APPROVED', 'CLEARANCE_IN_PROGRESS'] } } }
+            ]
+          },
+          select: {
+            fullName: true,
+            employeeId: true,
+            lifecycleStatus: true,
+            department: { select: { name: true } },
+            user: { select: { status: true, email: true } }
+          },
+          take: 50
+        }).catch((err) => { console.error('[Copilot] onNotice query error:', err.message); return []; }),
         prisma.jobPost.count({ where: { ...orgFilter, isActive: true } }).catch(() => 0),
         prisma.leaveRequest.count({ where: { status: 'PENDING', ...(organizationId ? { user: { organizationId } } : {}) } }).catch(() => 0),
+        prisma.leaveRequest.findMany({
+          where: {
+            status: 'APPROVED',
+            ...(organizationId ? { user: { organizationId } } : {})
+          },
+          select: {
+            id: true,
+            leaveType: true,
+            totalDays: true,
+            startDate: true,
+            endDate: true,
+            user: { select: { email: true, employeeProfile: { select: { fullName: true, employeeId: true } } } }
+          },
+          take: 50,
+          orderBy: { startDate: 'desc' }
+        }).catch((err) => { console.error('[Copilot] approvedLeaves query error:', err.message); return []; }),
         prisma.department.findMany({
           where: orgFilter,
           select: { name: true, _count: { select: { employees: true } } }
         }).catch(() => []),
         prisma.employeeProfile.findMany({
           where: orgFilter,
-          select: { fullName: true, employeeId: true, designation: true, department: { select: { name: true } }, lifecycleStatus: true },
+          select: {
+            fullName: true,
+            employeeId: true,
+            employmentType: true,
+            lifecycleStatus: true,
+            department: { select: { name: true } },
+            user: { select: { email: true, role: true, isActive: true, status: true, customRole: { select: { name: true } }, candidateProfile: { select: { role: true, skills: true } } } },
+            application: { select: { jobPost: { select: { title: true, department: true } } } }
+          },
           take: 100,
-          orderBy: { createdAt: 'desc' }
-        }).catch(() => []),
+          orderBy: { joiningDate: 'desc' }
+        }).catch((err) => { console.error('[Copilot] employeeProfile query error:', err.message); return []; }),
+        searchTerms.length > 0
+          ? prisma.employeeProfile.findMany({
+              where: {
+                ...orgFilter,
+                OR: searchTerms.flatMap(t => [
+                  { fullName: { contains: t } },
+                  { employeeId: { contains: t } },
+                  { user: { email: { contains: t } } },
+                  { department: { name: { contains: t } } },
+                  { application: { jobPost: { title: { contains: t } } } },
+                  { user: { candidateProfile: { role: { contains: t } } } },
+                  { user: { candidateProfile: { skills: { contains: t } } } }
+                ])
+              },
+              select: {
+                fullName: true,
+                employeeId: true,
+                employmentType: true,
+                lifecycleStatus: true,
+                department: { select: { name: true } },
+                user: { select: { email: true, role: true, isActive: true, status: true, customRole: { select: { name: true } }, candidateProfile: { select: { role: true, skills: true } } } },
+                application: { select: { jobPost: { select: { title: true, department: true } } } }
+              },
+              take: 50
+            }).catch((err) => { console.error('[Copilot] matchedEmployees error:', err.message); return []; })
+          : Promise.resolve([]),
+        searchTerms.length > 0
+          ? prisma.candidateProfile.findMany({
+              where: {
+                ...(organizationId ? { user: { organizationId } } : {}),
+                OR: searchTerms.flatMap(t => [
+                  { fullName: { contains: t } },
+                  { role: { contains: t } },
+                  { skills: { contains: t } },
+                  { user: { email: { contains: t } } }
+                ])
+              },
+              select: {
+                fullName: true,
+                role: true,
+                skills: true,
+                experience: true,
+                user: { select: { email: true } },
+                applications: { select: { status: true, jobPost: { select: { title: true } } }, take: 3 }
+              },
+              take: 30
+            }).catch((err) => { console.error('[Copilot] matchedCandidates error:', err.message); return []; })
+          : Promise.resolve([]),
         prisma.leaveRequest.findMany({
           where: { status: 'PENDING', ...(organizationId ? { user: { organizationId } } : {}) },
-          select: { id: true, leaveType: true, totalDays: true, startDate: true, user: { select: { name: true, email: true } } },
+          select: { id: true, leaveType: true, totalDays: true, startDate: true, user: { select: { email: true, employeeProfile: { select: { fullName: true } } } } },
           take: 5
-        }).catch(() => []),
+        }).catch((err) => { console.error('[Copilot] leaveRequest query error:', err.message); return []; }),
         prisma.jobPost.findMany({
           where: orgFilter,
           select: { id: true, title: true, department: true, location: true, isActive: true, _count: { select: { applications: true } } },
-          take: 15,
+          take: 50,
           orderBy: { createdAt: 'desc' }
         }).catch(() => []),
         prisma.jobApplication.findMany({
@@ -582,9 +710,9 @@ async function getRoleGatedDatabaseContext({ userId, role, organizationId, inten
               }
             }
           },
-          take: 25,
+          take: 100,
           orderBy: { submittedAt: 'desc' }
-        }).catch(() => []),
+        }).catch((err) => { console.error('[Copilot] jobApplication query error:', err.message); return []; }),
         prisma.jobApplication.groupBy({
           by: ['status'],
           where: appOrgFilter,
@@ -607,7 +735,7 @@ async function getRoleGatedDatabaseContext({ userId, role, organizationId, inten
         prisma.offer.findMany({
           where: organizationId ? { application: appOrgFilter } : {},
           select: { id: true, candidate: true, role: true, salary: true, status: true, joiningDate: true, sentDate: true },
-          take: 15,
+          take: 50,
           orderBy: { createdAt: 'desc' }
         }).catch(() => [])
       ]);
@@ -626,21 +754,75 @@ async function getRoleGatedDatabaseContext({ userId, role, organizationId, inten
       }
       const totalApplicationsCount = Object.values(pipelineStageCounts).reduce((a, b) => a + b, 0);
 
+      const mappedApprovedLeaves = approvedLeavesList.map(l => {
+        const s = l.startDate ? new Date(l.startDate) : null;
+        const e = l.endDate ? new Date(l.endDate) : null;
+        const isToday = Boolean(s && e && s <= todayEnd && e >= todayStart);
+        return {
+          employeeName: l.user?.employeeProfile?.fullName || l.user?.email,
+          employeeId: l.user?.employeeProfile?.employeeId || null,
+          leaveType: l.leaveType,
+          totalDays: l.totalDays,
+          startDate: s ? s.toISOString().split('T')[0] : 'N/A',
+          endDate: e ? e.toISOString().split('T')[0] : 'N/A',
+          isOnLeaveToday: isToday
+        };
+      });
+      const currentlyOnLeaveToday = mappedApprovedLeaves.filter(l => l.isOnLeaveToday);
+
       context.organizationMetrics = {
         totalHeadcount: totalEmployees,
-        activeHeadcount: activeEmployees || totalEmployees,
-        onNoticeCount: onNoticeEmployees,
+        activeHeadcount: activeEmployees,
+        inactiveCount,
+        inactiveEmployees: inactiveList.map(e => ({
+          name: e.fullName,
+          code: e.employeeId,
+          email: e.user?.email || null,
+          department: e.department?.name || 'General',
+          status: e.user?.isActive === false ? 'INACTIVE' : (e.lifecycleStatus || e.user?.status)
+        })),
+        onNoticeCount: onNoticeList.length,
+        onNoticeEmployees: onNoticeList.map(e => ({
+          name: e.fullName,
+          code: e.employeeId,
+          email: e.user?.email || null,
+          department: e.department?.name || 'General',
+          status: e.lifecycleStatus || e.user?.status
+        })),
         activeJobOpenings: activeJobs,
         pendingApplications: totalApplicationsCount,
         orgPendingLeaves: pendingLeavesCount,
+        employeesOnLeaveTodayCount: currentlyOnLeaveToday.length,
+        employeesOnLeaveToday: currentlyOnLeaveToday,
+        approvedLeavesCount: mappedApprovedLeaves.length,
+        approvedLeaves: mappedApprovedLeaves,
         totalDepartments: departments.length,
         departments: departments.map(d => ({ name: d.name, employeeCount: d._count?.employees || 0 })),
         recentEmployees: recentEmployees.map(e => ({
           name: e.fullName,
           code: e.employeeId,
-          role: e.designation,
-          department: e.department?.name,
-          status: e.lifecycleStatus
+          email: e.user?.email || null,
+          role: e.application?.jobPost?.title || e.user?.candidateProfile?.role || e.user?.customRole?.name || e.user?.role || e.employmentType,
+          skills: e.user?.candidateProfile?.skills || null,
+          department: e.department?.name || e.application?.jobPost?.department || 'General',
+          status: e.user?.isActive === false ? 'INACTIVE' : (e.lifecycleStatus || e.user?.status)
+        })),
+        matchedEmployeesFromQuery: matchedEmployees.map(e => ({
+          name: e.fullName,
+          code: e.employeeId,
+          email: e.user?.email || null,
+          role: e.application?.jobPost?.title || e.user?.candidateProfile?.role || e.user?.customRole?.name || e.user?.role || e.employmentType,
+          skills: e.user?.candidateProfile?.skills || null,
+          department: e.department?.name || e.application?.jobPost?.department || 'General',
+          status: e.user?.isActive === false ? 'INACTIVE' : (e.lifecycleStatus || e.user?.status)
+        })),
+        matchedCandidatesFromQuery: matchedCandidates.map(c => ({
+          name: c.fullName,
+          email: c.user?.email || null,
+          role: c.role || c.applications?.[0]?.jobPost?.title || null,
+          skills: c.skills || null,
+          experience: c.experience || null,
+          applications: c.applications?.map(a => ({ role: a.jobPost?.title, stage: a.status })) || []
         }))
       };
 
@@ -698,7 +880,7 @@ async function getRoleGatedDatabaseContext({ userId, role, organizationId, inten
 
       context.pendingLeavesList = pendingLeavesList.map(l => ({
         id: l.id,
-        employeeName: l.user?.name || l.user?.email,
+        employeeName: l.user?.employeeProfile?.fullName || l.user?.email,
         leaveType: l.leaveType,
         totalDays: l.totalDays,
         startDate: l.startDate ? new Date(l.startDate).toISOString().split('T')[0] : 'N/A'
@@ -1243,7 +1425,8 @@ const handleCopilotChat = async (req, res, next) => {
         userId,
         role,
         organizationId,
-        intent
+        intent,
+        message
       });
     } catch (dbErr) {
       console.warn('[CopilotController] Error fetching verified data:', dbErr.message);
